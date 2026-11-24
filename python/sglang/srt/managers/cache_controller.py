@@ -1105,16 +1105,25 @@ class HiCacheController:
             for transfer in getattr(operation, "pool_transfers", None) or []
             if transfer.indices_from_pool == PoolName.KV
         ]
+        rolling = getattr(self.storage_backend, "read_across_batches", None)
+        if rolling is not None:
+            def progress(pages):
+                self._emit_prefetch_ack(PrefetchAck(rid=operation.request_id, operation=operation,
+                                                    completed_tokens=pages * self.page_size))
+            completed = rolling(operation, kv_derived_transfers, progress)
+            if completed is not NotImplemented:
+                return completed
         all_success = True
         completed_pages = 0
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_pages = getattr(self.storage_backend, "prefetch_read_batch_pages", STORAGE_BATCH_SIZE)
+        for i in range(0, len(operation.hash_value), batch_pages):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
             if all_success and operation.is_terminated():
                 all_success = False
             if all_success:
-                batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+                batch_hashes = operation.hash_value[i : i + batch_pages]
                 batch_host_indices = operation.host_indices[
                     i * self.page_size : (i + len(batch_hashes)) * self.page_size
                 ]
@@ -1149,7 +1158,7 @@ class HiCacheController:
                 completed_tokens=completed_pages * self.page_size,
                 operation=operation,
             )
-            self.prefetch_sync_queue.put(ack)
+            self._emit_prefetch_ack(ack)
         return completed_pages
 
     def _page_transfer_kv_batch(
@@ -1167,6 +1176,12 @@ class HiCacheController:
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
         """
+        read_combined = getattr(self.storage_backend, "read_kv_derived_batch", None)
+        if read_combined is not None:
+            completed = read_combined(batch_hashes, batch_host_indices, kv_derived_transfers)
+            if completed is not NotImplemented:
+                return completed
+
         # Read from KV pool.
         kv_hits = self.page_get_func(
             operation, batch_hashes, batch_host_indices, extra_info
@@ -1191,10 +1206,16 @@ class HiCacheController:
         # Clamp to minimal number of hits.
         return min([kv_hits, *sidecar_hits.values()])
 
+    def _emit_prefetch_ack(self, ack):
+        getattr(ack.operation, "_full_ack_sink", self.prefetch_sync_queue).put(ack)
+
     def prefetch_io_aux_func(self):
         """
         Auxiliary function conducting IO operations for prefetching.
         """
+        serve = getattr(self.storage_backend, "serve_prefetch_queue", None)
+        if serve is not None:
+            return serve(self, PrefetchAck)
         while not self.storage_stop_event.is_set():
             try:
                 operation = self.prefetch_buffer.get(block=True, timeout=1)
