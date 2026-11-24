@@ -1,9 +1,7 @@
-"""Per-rank Prefill budget using the COMM5 H20 local non-FFN time fit."""
+"""Per-rank Prefill budget using the H20 local non-FFN time fit."""
 
 from math import isfinite
 from sglang.srt.managers import prefill_calibration as calibration
-
-from sglang.srt.model_executor import yoco_prefill
 
 from sglang.srt.model_executor import yoco_prefill
 

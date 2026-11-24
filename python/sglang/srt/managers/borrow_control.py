@@ -8,7 +8,7 @@ from uuid import uuid4
 
 RANKS = 8
 PAGE = 256
-KEEP = 132
+KEEP = int(os.environ.get("SGLANG_YOCO_PREFILL_KEEP", "132"))
 PLAN_SECONDS = 1.0
 BUDGET_MS = 500.0
 
@@ -32,7 +32,11 @@ def open_gate(prefill, decode):
     d = ordinary(
         decode,
         "decode",
-        ["decode_prealloc_queue_reqs", "decode_transfer_queue_reqs", "decode_retracted_queue_reqs"],
+        [
+            "decode_prealloc_queue_reqs",
+            "decode_transfer_queue_reqs",
+            "decode_retracted_queue_reqs",
+        ],
     )
     return p > 16 and d < 112
 
@@ -53,12 +57,19 @@ class Control:
                     started REAL, ended REAL);
                 CREATE TABLE IF NOT EXISTS tickets (
                     rid TEXT PRIMARY KEY, gid INTEGER NOT NULL REFERENCES groups(id),
-                    rank INTEGER NOT NULL, n INTEGER NOT NULL, hit INTEGER,
+                    rank INTEGER NOT NULL, n INTEGER NOT NULL, hit INTEGER, durable INTEGER NOT NULL DEFAULT 0,
                     state TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS by_group ON tickets(gid,rank,state);
                 CREATE INDEX IF NOT EXISTS by_state ON groups(state,id);
             """
             )
+
+            if "durable" not in {
+                row[1] for row in self.db.execute("PRAGMA table_info(tickets)")
+            }:
+                self.db.execute(
+                    "ALTER TABLE tickets ADD COLUMN durable INTEGER NOT NULL DEFAULT 0"
+                )
 
     def create(self, now):
         return self.db.execute(
@@ -66,14 +77,14 @@ class Control:
             (now, now + PLAN_SECONDS),
         ).lastrowid
 
-    def offer(self, gid, rank, n, now):
+    def offer(self, gid, rank, n, now, durable=0):
         if not 0 <= rank < RANKS or n <= 0:
             raise ValueError((rank, n))
         rid = "borrow-" + uuid4().hex
         added = self.db.execute(
-            """INSERT INTO tickets(rid,gid,rank,n,state)
-            SELECT ?,id,?,?,'offered' FROM groups WHERE id=? AND state='open' AND deadline>?""",
-            (rid, rank, n, gid, now),
+            """INSERT INTO tickets(rid,gid,rank,n,durable,state)
+            SELECT ?,id,?,?,?,'offered' FROM groups WHERE id=? AND state='open' AND deadline>?""",
+            (rid, rank, n, durable, gid, now),
         ).rowcount
         return rid if added else None
 
@@ -166,10 +177,12 @@ class Control:
     def finish(self, gid, state, now):
         assert state in ("done", "failed")
         self.db.execute(
-            "UPDATE groups SET state=?,ended=? WHERE id=? AND state='running'", (state, now, gid)
+            "UPDATE groups SET state=?,ended=? WHERE id=? AND state='running'",
+            (state, now, gid),
         )
 
     def expire_open(self, now):
         self.db.execute(
-            """UPDATE groups SET state='cancelled' WHERE state='open' AND deadline<?""", (now,)
+            """UPDATE groups SET state='cancelled' WHERE state='open' AND deadline<?""",
+            (now,),
         )

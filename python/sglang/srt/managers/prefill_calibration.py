@@ -1,4 +1,4 @@
-"""Measured local compute costs and verified 3FS-to-host service cost for COMM5."""
+"""Measured local compute costs and verified 3FS-to-host service cost for H20 Prefill."""
 import json
 import logging
 import os

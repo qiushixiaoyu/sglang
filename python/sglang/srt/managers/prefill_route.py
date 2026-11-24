@@ -152,6 +152,7 @@ class PrefillRoutes:
         self.warn_control_at = 0.
         self.mode = "affinity"
         self.refresh_at = 0.
+        self.read_held = [[] for _ in self.ranks]
         self.index = None
         self.retry_storage_at = 0.
 
@@ -173,6 +174,7 @@ class PrefillRoutes:
             self.ranks[snap.dp_rank].snapshot(snap,now)
 
     def durable_prefix(self, keys, now):
+        self.legacy_pages = []
         if not keys or now<self.retry_storage_at:
             return 0
         try:
@@ -181,7 +183,12 @@ class PrefillRoutes:
                     from sglang.srt.mem_cache.storage.hf3fs.full_meta_client import Catalog
                     from sglang.srt.mem_cache.storage.hf3fs.full_page_store import load_layout
                     self.index = Catalog(load_layout(Path(os.environ["SGLANG_FULL_ROOT"])))
-                entries, _ = self.index.sources(keys, timeout=0.015)
+                entries, legacy = self.index.sources(keys, timeout=0.015)
+                self.legacy_pages = [0]
+                for entry, old in zip(entries, legacy, strict=True):
+                    if entry is None:
+                        break
+                    self.legacy_pages.append(self.legacy_pages[-1] + int(old))
             else:
                 if self.index is None:
                     from sglang.srt.mem_cache.storage.hf3fs.full_page_index import PageIndex
@@ -222,13 +229,30 @@ class PrefillRoutes:
             n = (length-1)//PAGE*PAGE
             keys = get_hash_str(ids[:n], storage_namespace_seed(req.extra_key,req.cache_salt or None),page_size=PAGE)
         durable = self.durable_prefix(keys,now)
+        from . import rolling_cost as rc
         predictions = {}
+        read_predictions = {}
         for i in available:
             r = self.ranks[i]
             hbm = r.hbm_prefix(keys,now)
             prefix = max(durable,hbm)
             compute = work_ms(length,prefix)
-            read = calibration.restore_ms(durable-hbm)
+            missing = max(0, durable-hbm)
+            read = calibration.restore_ms(missing)
+            packed = 0
+            if missing and self.legacy_pages:
+                legacy = self.legacy_pages[-1] - self.legacy_pages[hbm//PAGE]
+                packed = missing//PAGE - legacy
+                held = self.read_held[i]
+                held[:] = [v for v in held if now < v.issued + v.duration / 1000]
+                if legacy:
+                    read = 4.564063708980091 + 2.4591225532290215 * legacy * PAGE / 1024
+                    if packed:
+                        read += rc.prefill(packed) - 3.6657490685
+                    packed = 0
+                else:
+                    read = rc.shared(packed, held, now, rc.prefill)
+            read_predictions[i] = read, packed
             queue = r.backlog + sum(v for _,v in r.in_transit)
             score = max(queue,read)+compute
             full = r.count+len(r.in_transit)>=r.limit
@@ -264,13 +288,16 @@ class PrefillRoutes:
                 candidates.append(dict(rank=rank, full=at_capacity, count=state.count,
                     limit=state.limit, pending=len(state.in_transit), snapshot_s=state.timestamp,
                     backlog_ms=state.backlog, queue_ms=queue_ms, hbm=hint,
-                    read_ms=calibration.restore_ms(durable-hint), compute_ms=compute_ms,
+                    read_ms=read_predictions[rank][0], compute_ms=compute_ms,
                     score_ms=finish_ms, rotation=rotation))
             audit.emit("dispatch", rid=req.rid, seq=seq, rank=target, original=rotation_winner,
                        forced=forced is not None, length=length, durable=durable, cards=candidates)
         send(controller.workers[target],req)
+        read_ms, packed = read_predictions[target]
+        if packed:
+            self.read_held[target].append(rc.Reservation(packed, time.monotonic(), read_ms))
         r.reserve(seq,cost,keys)
-        ready_at = time.monotonic() + calibration.restore_ms(durable-hbm)/1000
+        ready_at = time.monotonic() + read_ms/1000
         if self.mode == "tail_peak":
             r.tail.reserve(seq,length,prefix,ready_at,first,placed)
         logger.info("TAIL_ROUTE policy=%s rank=%d seq=%d original=%d reason=%s extra_ms=%.3f cpu_us=%.1f peers=%d depth=%d farthest=%d peak=%d original_peak=%d",

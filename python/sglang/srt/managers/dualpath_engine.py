@@ -46,7 +46,7 @@ class DPGroup:
         if req.routed_dp_rank is not None:
             force=req.routed_dp_rank
             if force not in self.owner._active_workers:raise ValueError('inactive requested rank')
-            if mode == "dualpath_hbm":
+            if mode == "dualpath_hbm" or self.borrow_hints is not None:
                 keys, parent = input_keys(req)
                 self.send(req,force,n,'forced',keys=keys,parent=parent)
             else:
@@ -57,7 +57,7 @@ class DPGroup:
             rank=active[self.owner.round_robin_counter%len(active)]
             self.owner.round_robin_counter=(self.owner.round_robin_counter+1)%len(active)
             self.send(req,rank,n,'rr');return
-        keys,parent = input_keys(req) if mode == "dualpath_hbm" else (None,None)
+        keys,parent = input_keys(req) if mode == "dualpath_hbm" or self.borrow_hints is not None else (None,None)
         self.fifo.append((req,n,keys,parent))
     def flush(self):
         if self.borrow_hints is not None:
@@ -70,7 +70,7 @@ class DPGroup:
         for i in range(count):
             req,n,keys,parent=self.fifo[0]
             now = time.monotonic()
-            hits = {r:self.ranks[r].hints.prefix(keys,n,now) for r in states} if keys else {}
+            hits = {r:self.ranks[r].hints.prefix(keys,n,now) for r in states} if keys and self.mode == "dualpath_hbm" else {}
             r,why=place(states,n,z,self.next,len(self.ranks),hits)
             if r is None:break
             self.send(req,r,n,why,z/(100*len(states)),keys,parent,hits.get(r,0));self.fifo.popleft()

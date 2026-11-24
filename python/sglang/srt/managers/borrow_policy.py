@@ -1,4 +1,4 @@
-"""Whole-group wall-time placement. Calibration coefficients apply to COMM6 only."""
+"""Whole-group wall-time placement. Calibration coefficients are specific to the profiled H20 Decode group."""
 
 from dataclasses import dataclass
 import math

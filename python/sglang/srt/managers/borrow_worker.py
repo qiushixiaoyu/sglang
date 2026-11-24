@@ -30,6 +30,10 @@ class BorrowWorker:
         self.rank = get_parallel().dp_rank
         self.directory = Path(os.environ["SGLANG_DECODE_BORROW_DIR"])
         self.control = Control(self.directory)
+        from .borrow_restore import BorrowRestore
+
+        self.restore = BorrowRestore(scheduler, self.rank)
+        self.pending = {}
         self.held = {}
         self.epoch = 0
         self.poll_at = 0.0
@@ -43,7 +47,9 @@ class BorrowWorker:
         if now < self.poll_at:
             return 0
         self.poll_at = now + 0.003
-        if self.control.db.execute("SELECT 1 FROM groups WHERE state='sealed' LIMIT 1").fetchone():
+        if self.control.db.execute(
+            "SELECT 1 FROM groups WHERE state='sealed' LIMIT 1"
+        ).fetchone():
             return self.control.claim(now)
         return 0
 
@@ -80,8 +86,13 @@ class BorrowWorker:
         req.lock = s.tree_cache.lock(req.last_node)
         occupied = queue._active_req_count()
         full = ((n - hit + PAGE - 1) // PAGE + 1) * PAGE
-        rows = n - hit + min(KEEP, hit)
-        rows += sum(r.extend_len + min(KEEP, r.prefix_len) for r, _ in self.held.values())
+        durable = ticket["durable"]
+        assert 0 <= durable < n and durable % PAGE == 0
+        planned = max(hit, durable)
+        rows = n - planned + min(KEEP, planned)
+        for rid, (r, _) in self.held.items():
+            prefix = self.pending[rid][1] if rid in self.pending else r.prefix_len
+            rows += len(r.origin_input_ids) - prefix + min(KEEP, prefix)
         if (
             s.req_to_token_pool.available_size() <= 0
             or occupied >= s.max_running_requests
@@ -94,6 +105,11 @@ class BorrowWorker:
         loc = queue._pre_alloc(req, indices, hit, hit)
         req.kv.cache_protected_len = hit
         req.local_prefill_ticket = ticket["gid"]
+        if planned > hit:
+            f = self.restore.submit(req, loc, hit, planned, ticket["deadline"])
+            self.held[req.rid] = (req, loc)
+            self.pending[req.rid] = (f, planned)
+            return
         if not self.control.ready(req.rid, self.rank, n, hit):
             self.reject(req, "local Prefill admission expired", allocated=True)
             return
@@ -110,9 +126,40 @@ class BorrowWorker:
         now = time.monotonic()
         for rid, (req, loc) in tuple(self.held.items()):
             ticket = self.control.ticket(rid)
-            abort_requested = abort is not None and (abort.abort_all or rid.startswith(abort.rid))
+            abort_requested = abort is not None and (
+                abort.abort_all or rid.startswith(abort.rid)
+            )
+            if rid in self.pending:
+                future, planned = self.pending[rid]
+                if abort_requested:
+                    self.control.cancel(rid)
+                if not future.done():
+                    continue
+                del self.pending[rid]
+                got = future.result()
+                hbm = req.prefix_len
+                _, loc = self.held[rid]
+                if (
+                    got != planned - hbm
+                    or abort_requested
+                    or ticket is None
+                    or not self.control.ready(
+                        rid, self.rank, len(req.origin_input_ids), planned
+                    )
+                ):
+                    del self.held[rid]
+                    self.reject(
+                        req, "FULL read incomplete or ticket expired", allocated=True
+                    )
+                    continue
+                req.storage_hit_start = hbm
+                req.storage_hit_length = got
+                req.prefix_len = planned
+                self.held[rid] = (req, loc[got:])
             expired = (
-                ticket is not None and ticket["phase"] == "open" and ticket["deadline"] + 0.05 < now
+                ticket is not None
+                and ticket["phase"] == "open"
+                and ticket["deadline"] + 0.05 < now
             )
             if abort_requested or expired:
                 cancelled = self.control.cancel(rid)
@@ -161,22 +208,32 @@ class BorrowWorker:
                     s.enable_overlap,
                     s.spec_algorithm,
                 )
-                slots = torch.tensor([r.kv.req_pool_idx for r in reqs], dtype=torch.int64)
+                slots = torch.tensor(
+                    [r.kv.req_pool_idx for r in reqs], dtype=torch.int64
+                )
                 batch.prepare_for_extend(
-                    reserved=(torch.cat([loc for _, loc in rows]), slots.to(s.device), slots)
+                    reserved=(
+                        torch.cat([loc for _, loc in rows]),
+                        slots.to(s.device),
+                        slots,
+                    )
                 )
                 batch.contains_last_prefill_chunk = True
                 batch.prefill_stats = PrefillStats(
                     sum(r.extend_len for r in reqs),
                     sum(r.prefix_len for r in reqs),
                     0,
-                    QueueCount.from_reqs(s.running_batch.reqs, s.enable_priority_scheduling),
+                    QueueCount.from_reqs(
+                        s.running_batch.reqs, s.enable_priority_scheduling
+                    ),
                     len(reqs),
                     log_device_hit_tokens=sum(r.prefix_len for r in reqs),
                     log_replay_tokens=sum(min(KEEP, r.prefix_len) for r in reqs),
                 )
             batch = s.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
-            batch = s.ngram_embedding_manager.prepare_for_forward(batch, chunked_req=None)
+            batch = s.ngram_embedding_manager.prepare_for_forward(
+                batch, chunked_req=None
+            )
             s.cur_batch_for_debug = batch
             from sglang.srt.managers import borrow_experts
 
@@ -190,8 +247,10 @@ class BorrowWorker:
             s.process_batch_result(batch, result)
             if rids:
                 for req in batch.reqs:
-                    if req.storage_hit_length or req.cached_tokens_storage:
-                        raise RuntimeError(f"Local Prefill loaded storage tokens for {req.rid}")
+                    if req.storage_hit_length != req.cached_tokens_storage:
+                        raise RuntimeError(
+                            f"Local Prefill storage accounting mismatch for {req.rid}"
+                        )
                 batch.filter_batch()
                 s.running_batch.filter_batch()
                 if not batch.is_empty():

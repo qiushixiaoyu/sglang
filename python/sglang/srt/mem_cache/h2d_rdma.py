@@ -38,7 +38,7 @@ class Sender:
         peer=get_mooncake_transfer_engine()
         self.peer=peer.get_session_id()
         self.engine=TransferEngine()
-        nic='mlx5_'+str(self.device+1)
+        nic = os.getenv("SGLANG_FULL_NIC_PREFIX", "mlx5_") + str(self.device + 1)
         if self.engine.initialize(peer.hostname,'P2PHANDSHAKE','rdma',nic):
             raise RuntimeError('local RNIC initialization failed')
         torch.cuda.set_device(self.device)
