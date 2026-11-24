@@ -24,7 +24,7 @@ logging.basicConfig(
 
 
 # --- Data Models ---
-from .rank_metadata import RankMetadata
+from sglang.srt.mem_cache.storage.hf3fs.rank_metadata import RankMetadata
 
 
 class GlobalMetadataState:

@@ -89,7 +89,14 @@ class PackedPages:
         raw = [bytes.fromhex(k) for k in keys]
         if any(len(k) != 32 for k in raw):
             raise ValueError("invalid prefix key")
-        buffers = self.buffers([p[n] for p in pages for n in NAMES])
+        values = []
+        for page in pages:
+            for component in COMPONENTS:
+                value = page[component.name]
+                if memoryview(value).nbytes != component.payload:
+                    raise ValueError(f"Invalid FULL component size for {component.name}")
+                values.append(value)
+        buffers = self.buffers(values)
         ix = self.index.pack
         reservations = ix.reserve_batch(len(keys))
         sizes = self.rings[0].io(
