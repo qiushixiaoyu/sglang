@@ -49,7 +49,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import available_and_evictable_str, release_kv_cache
+from sglang.srt.mem_cache.common import (
+    available_and_evictable_str,
+    free_swa_out_of_window_slots,
+    release_kv_cache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -150,6 +154,7 @@ class CacheConfig:
 
     # SWA
     sliding_window_size: Optional[int] = None
+    decoder_swa_bounded_replay: bool = False
 
     # Mamba
     enable_mamba_extra_buffer: bool = False
@@ -739,6 +744,7 @@ def build_fixture(
         page_size=cfg.page_size if tree_page_size is None else tree_page_size,
         disable=False,
         sliding_window_size=cfg.sliding_window_size,
+        decoder_swa_bounded_replay=cfg.decoder_swa_bounded_replay,
         tree_components=cfg.components,
         enable_mamba_extra_buffer=cfg.enable_mamba_extra_buffer,
         enable_kv_cache_events=enable_kv_cache_events,
@@ -7731,6 +7737,130 @@ class UnifiedRadixCacheSuite:
             forward_len - expected_evicted,
         )
 
+    def _check_branch_checkpoint_keeps_prompt_end(self, *, tail_len, chunked):
+        """Keep the prompt's last full page matchable after decode moves past
+        its SWA window, including partial pages and multiple prefill chunks."""
+        if not self.cfg.has_swa or self.cfg.has_mamba or self.cfg.is_eagle:
+            self.skipTest("requires non-EAGLE Full+SWA")
+
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        ps = self.cfg.page_size
+        window_pages = -(-self.cfg.sliding_window_size // ps)
+        full_total = allocator.full_available_size()
+        swa_total = allocator.swa_available_size()
+
+        # An earlier turn has Full KV but no live SWA at the shared prefix.
+        shared = self._make_seq(1, window_pages + 1)
+        branching_seqlen = len(shared)
+        earlier = shared + self._make_seq(1000, window_pages + 1)
+        earlier_kv = self._alloc(allocator, len(earlier))
+        allocator.free_swa_segment(earlier_kv[:branching_seqlen], start_pos=0)
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", earlier)),
+                value=earlier_kv,
+                component_evicted_seqlens={ComponentType.SWA: branching_seqlen},
+            )
+        )
+
+        prompt = (
+            shared
+            + self._make_seq(2000, 2 * window_pages + 2)
+            + list(range(7000, 7000 + tail_len))
+        )
+        prompt_floor = len(prompt) // ps * ps
+        output = self._make_seq(3000, window_pages + 1)
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prompt))))
+        self.assertEqual(match.swa_branching_seqlen, branching_seqlen)
+
+        req = self._make_req(req_to_token_pool)
+        req.origin_input_ids = array("q", prompt)
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.swa_branching_seqlen = match.swa_branching_seqlen
+        self._apply_match_to_req(req, match)
+        req.kv.cache_protected_len = match.device_prefix_len
+        req.lock = cache.lock(req.last_node)
+        owned = len(prompt) + len(output)
+        # Allocate the decode tail with the prompt so a partial page is shared
+        # exactly as in serving, rather than allocating a second tail page.
+        prefix_kv = cache.path_device_indices(req.last_node)
+        new_kv = self._alloc(allocator, owned - len(prefix_kv))
+        self.assertIsNotNone(new_kv)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, owned)),
+            torch.cat((prefix_kv, new_kv)),
+        )
+        req.kv.kv_allocated_len = owned
+        chunk_ends = [len(prompt)]
+        if chunked:
+            chunk_ends.insert(0, branching_seqlen + (window_pages + 1) * ps)
+        with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
+            for end in chunk_ends:
+                req.extend_end = end
+                req.kv.kv_committed_len = end
+                cache.checkpoint(req, up_to=end)
+                # Non-final chunks stop at the branch; the final one protects
+                # both the branch and the prompt end before decode starts.
+                protected = prompt_floor if end == len(prompt) else branching_seqlen
+                self.assertEqual(req.kv.cache_protected_len, protected)
+                self.assertEqual(
+                    cache.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", prompt)))
+                    ).device_prefix_len,
+                    protected,
+                )
+                cache.sanity_check()
+
+        req.output_ids = array("q", output)
+        req.kv.kv_committed_len = owned
+        free_swa_out_of_window_slots(
+            req,
+            owned - 1,
+            sliding_window_size=self.cfg.sliding_window_size,
+            page_size=ps,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=allocator,
+            retain_floor=cache.swa_retain_floor(req),
+        )
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+
+        follow_up = prompt + self._make_seq(4000, 1)
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", follow_up)))
+            ).device_prefix_len,
+            prompt_floor,
+        )
+        sibling = shared + self._make_seq(5000, 1)
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", sibling)))
+            ).device_prefix_len,
+            branching_seqlen,
+        )
+        self.assertEqual(
+            allocator.full_available_size() + cache.full_evictable_size(), full_total
+        )
+        self.assertEqual(
+            allocator.swa_available_size() + cache.swa_evictable_size(), swa_total
+        )
+        cache.sanity_check()
+
+    def test_swa_branch_checkpoint_keeps_prompt_end_window(self):
+        self._check_branch_checkpoint_keeps_prompt_end(tail_len=0, chunked=False)
+
+    def test_swa_branch_checkpoint_keeps_unaligned_prompt_end_window(self):
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=False
+        )
+
+    def test_swa_branch_checkpoint_keeps_prompt_end_window_across_chunks(self):
+        self._check_branch_checkpoint_keeps_prompt_end(
+            tail_len=max(1, self.cfg.page_size // 2), chunked=True
+        )
+
     def test_mamba_branching_seqlen_disabled_under_hicache(self):
         if not self.cfg.has_mamba or self.cfg.has_swa or self.cfg.page_size != 1:
             self.skipTest("requires page_size=1 Full+Mamba")
@@ -10748,6 +10878,77 @@ class TestReturnedValuesDrain(_InsertWalkSuite):
 class TestPrefetchCommitOrdering(CustomTestCase):
     """The prefetch commit's action ordering (mock-based)."""
 
+    def test_storage_hit_allocation_preserves_hybrid_boundary(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+
+        for component, pool in (
+            (None, None),
+            (ComponentType.SWA, PoolName.SWA),
+            (ComponentType.MAMBA, PoolName.MAMBA),
+        ):
+            with self.subTest(component=component):
+                cache = mock.MagicMock()
+                cache.host_memory_mode = "cache"
+                cache.page_size = cache.prefetch_threshold = 2
+                cache.storage_prefetch_retries = StoragePrefetchRetries()
+                cache._alloc_prefetch_aux_staging.return_value = True
+                operation = SimpleNamespace(
+                    handle=CacheRequestHandle("host-shortfall", 0),
+                    storage_start=0,
+                    storage_hit_count=8,
+                    hash_value=[f"h{i}" for i in range(4)],
+                    host_indices=None,
+                    is_terminated=lambda: False,
+                )
+                cache.ongoing_prefetch = {
+                    operation.handle: _OngoingPrefetch(
+                        0,
+                        RadixKey(array("q", range(8))),
+                        None,
+                        operation,
+                        None,
+                        {}
+                        if component is None
+                        else {component: [PoolTransfer(name=pool)]},
+                    )
+                }
+                controller = cache.cache_controller
+                controller.page_size = 2
+                controller.mem_pool_host.available_size.return_value = 4
+                controller.alloc_prefetch_host_buffers.side_effect = (
+                    lambda operation, count: torch.arange(count) if count <= 4 else None
+                )
+                controller.allocate_storage_hit = (
+                    HybridCacheController.allocate_storage_hit.__get__(controller)
+                )
+                controller.prefetch_hit_queue.get.return_value = operation
+
+                UnifiedRadixCache._drain_storage_control_queues_impl(
+                    cache, 1, 0, 0, 0, None, False
+                )
+
+                if component is None:
+                    controller.prefetch_buffer.put.assert_called_once_with(operation)
+                    self.assertEqual(operation.storage_hit_count, 4)
+                    self.assertEqual(operation.hash_value, ["h0", "h1"])
+                    self.assertEqual(len(operation.host_indices), 4)
+                else:
+                    controller.prefetch_buffer.put.assert_not_called()
+                    self.assertEqual(operation.storage_hit_count, 8)
+                    self.assertEqual(operation.hash_value, [f"h{i}" for i in range(4)])
+                    self.assertIsNone(operation.host_indices)
+                    cache.revoke_pending_prefetch.assert_called_once_with(
+                        operation.handle
+                    )
+                    self.assertEqual(
+                        cache.storage_prefetch_retries._pending[
+                            operation.handle.rid
+                        ].storage_hit_end,
+                        8,
+                    )
+
     def test_prefetch_commit_applies_host_insert_actions_before_transfers(self):
         """The prefetch commit applies the host-insert walk's actions before
         commit_hicache_transfers, whose emissions ride a fresh list."""
@@ -11945,6 +12146,64 @@ class TestStreamingSessionLockLifecycle(CustomTestCase):
         release_kv_cache(req, cache, checkpoint=True)
         self.assertNotIn("s", cache.session.slots)
         cache.sanity_check()
+
+    def test_bounded_replay_turn_borrows_record_without_hold_back(self):
+        """A short turn borrows its whole record; holding back a window would end
+        the match inside the published prompt, which the slot cannot rewind."""
+        cache, allocator, pool = build_fixture(
+            replace(self.cfg, decoder_swa_bounded_replay=True)
+        )
+        session = self._session("s")
+        first = self._admitted_turn(cache, allocator, pool, list(range(1, 9)), session)
+        cache.maybe_hand_to_session(first)
+        cache.checkpoint(first, up_to=8)
+        first.finished_reason = FINISH_LENGTH(length=0)
+        self.assertTrue(cache.session.try_cache_finished_req(first))
+
+        req = self._turn(list(range(1, 11)), session)
+        req.init_next_round_input(cache)
+        self.assertIn("s", cache.session.slots)
+        self.assertEqual(req.prefix_len, 8)
+
+        cache.session.release_session("s")
+        cache.sanity_check()
+
+
+class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(CustomTestCase):
+    def _matched_len(self, cache, tokens) -> int:
+        req = Req(
+            rid="decoder-swa-bounded-replay",
+            origin_input_text="",
+            origin_input_ids=array("q", tokens),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.init_next_round_input(cache)
+        return req.prefix_len
+
+    def test_match_stops_one_window_short_under_bounded_replay(self):
+        cfg = CacheConfig(
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=128,
+        )
+        for bounded_replay, matched in ((False, 200), (True, 260 - 128)):
+            with self.subTest(decoder_swa_bounded_replay=bounded_replay):
+                cache, allocator, _ = build_fixture(
+                    replace(cfg, decoder_swa_bounded_replay=bounded_replay)
+                )
+                cached = list(range(1, 201))
+                value = allocator.alloc(len(cached))
+                self.assertIsNotNone(value)
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(array("q", cached)), value=value[: len(cached)]
+                    )
+                )
+                # 200 of 260 cached: a plain hit would leave a 60-row extend
+                prompt = cached + list(range(1001, 1061))
+                self.assertEqual(
+                    cache.swa_reprefill_tail_tokens(), 128 if bounded_replay else 0
+                )
+                self.assertEqual(self._matched_len(cache, prompt), matched)
 
 
 if __name__ == "__main__":
