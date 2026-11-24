@@ -373,6 +373,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        pins = getattr(self, "full_write_pins", None)
+        if pins is not None and pins.refs:
+            page_ids = pins.filter_free(page_ids)
+            if not page_ids[0].numel():
+                return
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
@@ -393,6 +398,13 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self._debug_check_no_duplicate_pages()
 
     def clear(self):
+        pins = getattr(self, "full_write_pins", None)
+        if pins is not None:
+            pins.reap()
+            if pins.refs or pins.deferred:
+                raise RuntimeError(
+                    "drain FULL export pins before resetting the allocator"
+                )
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(
             1, self.num_pages + 1, dtype=torch.int64, device=self.device

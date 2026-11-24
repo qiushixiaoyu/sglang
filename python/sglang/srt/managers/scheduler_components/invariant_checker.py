@@ -114,6 +114,11 @@ class SchedulerInvariantChecker:
             protected = self.tree_cache.protected_size()
             session_held = self.pool_stats_observer.session_held_tokens()
             total = self.max_total_num_tokens
+        pins = getattr(
+            getattr(allocator, "full_attn_allocator", None), "full_write_pins", None
+        )
+        if pins is not None:
+            protected += len(pins.deferred) * allocator.page_size
         full_evictable_size = ps.full_evictable_size
         full_available = ps.full_available_size
         class_watermark_msg = ""

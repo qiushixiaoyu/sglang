@@ -112,10 +112,53 @@ class FullPageReader(HiCacheStorage):
 
 @lru_cache(maxsize=1)
 def _writer(root):
-    return FullPages.open(root, True)
+    size = int(os.environ.get("SGLANG_FULL_WRITE_BATCH", "1"))
+    if not 1 <= size <= 8:
+        raise ValueError("SGLANG_FULL_WRITE_BATCH must be in [1, 8]")
+    writer = FullPages.open(root, True)
+    writer.write_batch_pages = size
+    return writer
 
 
-def write_committed_full(req, processor):
+def _export_pages(table, views, logical):
+    """Gather whole GPU pages in the existing per-layer serialization order."""
+
+    offsets = torch.arange(PAGE, device=table.device)
+    starts = torch.tensor(logical, device=table.device, dtype=torch.long) * PAGE
+    loc = table[starts[:, None] + offsets].long()
+    bases = loc[:, 0]
+    aligned = torch.all((bases > 0) & (bases % PAGE == 0))
+    if not torch.equal(loc, bases[:, None] + offsets) or not aligned.item():
+        raise ValueError("FULL GPU page is not contiguous and aligned")
+    physical = bases // PAGE
+    pages = [{} for _ in logical]
+    for name, buffers in views.items():
+        layers = [
+            b.index_select(0, physical).contiguous().view(torch.uint8).reshape(len(logical), -1)
+            for b in buffers
+        ]
+        host = torch.cat(layers, dim=1).cpu().numpy()
+        for page, row in zip(pages, host):
+            page[name] = row
+    return pages
+
+
+def _commit_groups(req, writer, table, views, base, keys, existing):
+    size = writer.write_batch_pages
+    for start in range(0, len(keys), size):
+        end = min(start + size, len(keys))
+        missing = [i for i in range(start, end) if existing[i] is None]
+        if missing:
+            pages = _export_pages(table, views, [base + i for i in missing])
+            published = writer.write_batch([keys[i] for i in missing], pages)
+            for i, new in zip(missing, published):
+                if new:
+                    logger.info("FULL Decode committed boundary=%d key=%s", (base + i + 1) * PAGE, keys[i])
+        req._full_pages_written = base + end
+        req._full_last_hash = keys[end - 1]
+
+
+def write_committed_full(req, processor, *, ready_pages=None, generated=False, forward_ready=None):
     root = os.environ.get("SGLANG_FULL_ROOT")
     if not root or req.kv.req_pool_idx is None:
         return
@@ -127,6 +170,46 @@ def write_committed_full(req, processor):
         ),
     )
     count = end // PAGE
+    if ready_pages is not None:
+        count = min(count, ready_pages, len(req.origin_input_ids) // PAGE)
+    mode = os.environ.get("SGLANG_FULL_ASYNC", "sync")
+    if mode != "sync":
+        gate = getattr(req, "_full_gate", None)
+        if ready_pages is None and gate is not None:
+            from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+            gate.resolve(not isinstance(req.finished_reason, FINISH_ABORT))
+            if not gate.accepted:
+                return
+        progress = getattr(req, "_full_progress", None)
+        if count == 0 or (
+            not req.finished()
+            and progress
+            and progress.submitted >= count
+            and not (progress.tickets and progress.tickets[0].result is False)
+        ):
+            if progress and progress.tickets and progress.tickets[0].result is not None:
+                progress.advance()
+                req._full_pages_written = progress.confirmed
+            return
+        pool = processor.token_to_kv_pool_allocator.get_kvcache()
+        writer = getattr(pool, "_async_full", None)
+        if writer is None:
+            from .full_page_async import AsyncWriter
+            from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+                dsv4_low_ratio_regions,
+            )
+
+            views = {
+                name.value: buffers
+                for name, _, buffers, _ in dsv4_low_ratio_regions(pool, PAGE)
+            }
+            if set(views) != NAMES:
+                raise ValueError("unsupported FULL geometry")
+            pool._async_full = writer = AsyncWriter(processor, views, mode, root)
+        writer.submit(req, processor, count, early=ready_pages is not None,
+                      generated=generated, forward_ready=forward_ready)
+        return
     first = getattr(req, "_full_pages_written", 0)
     if first >= count or time.monotonic() < getattr(req, "_full_retry_at", 0):
         return
@@ -166,6 +249,9 @@ def write_committed_full(req, processor):
         for start in range(0, len(keys), 64):
             batch = keys[start : start + 64]
             slots = writer.index.lookup(batch)
+            if writer.write_batch_pages > 1 and len(batch) > 1:
+                _commit_groups(req, writer, table, pool._full_export_views, first + start, batch, slots)
+                continue
             for i, (key, existing) in enumerate(zip(batch, slots), first + start):
                 if existing is None:
                     loc = table[i * PAGE : (i + 1) * PAGE].long()

@@ -54,6 +54,7 @@ def _make_controller(num_dp_ranks: int) -> DataParallelController:
     ctl.status = [True] * num_dp_ranks
     ctl._active_workers = list(range(num_dp_ranks))
     ctl.round_robin_counter = 0
+    ctl.load_balance_method = LoadBalanceMethod.TOTAL_TOKENS
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
     return ctl
 
@@ -65,6 +66,62 @@ def _req(routed_dp_rank=None, bootstrap_room=None, input_ids=None):
         bootstrap_room=bootstrap_room,
         input_ids=input_ids or [],
     )
+
+
+class TestDecodeDual(CustomTestCase):
+    def test_deficit_selection_and_active_ranks(self):
+        from sglang.srt.managers.decode_dp_budget import DecodeDPBudget
+
+        budget = DecodeDPBudget(3)
+        a, b, _ = budget.ranks
+        a.count, a.tokens = 8, 512 * 1024
+        b.count, b.tokens = 12, 96 * 1024
+        self.assertEqual(budget.choose([0, 1], 128 * 1024), 1)
+        self.assertEqual(budget.choose([0, 1], 2 * 1024), 0)
+        a.running_limit = 8
+        self.assertEqual(budget.choose([0, 1], 2 * 1024), 1)
+        with self.assertRaises(RuntimeError):
+            budget.choose([], 1)
+
+    def test_unacknowledged_dispatch_and_reordered_receipts(self):
+        from sglang.srt.managers.decode_dp_budget import DecodeDPBudget
+
+        budget = DecodeDPBudget(2)
+        budget.record_send(0, 100)
+        budget.record_send(0, 900)
+        rank = budget.ranks[0]
+        rank.refresh(_load(timestamp=1, decode_assigned_reqs=0))
+        self.assertEqual(rank.outstanding(), (2, 1000))
+        # The second request was received and already finished. The first is
+        # still on the wire, so it must survive this newer idle snapshot.
+        rank.refresh(_load(timestamp=2, decode_assigned_reqs=0,
+                           decode_received_reqs=1, decode_received_prompt_tokens=900))
+        self.assertEqual(rank.outstanding(), (1, 100))
+        rank.refresh(_load(timestamp=1, decode_assigned_reqs=0))
+        self.assertEqual(rank.outstanding(), (1, 100))
+        rank.refresh(_load(timestamp=3, decode_assigned_reqs=1, decode_logical_tokens=107,
+                           decode_received_reqs=2, decode_received_prompt_tokens=1000))
+        self.assertEqual(rank.outstanding(), (1, 107))
+        rank.refresh(_load(timestamp=4, decode_assigned_reqs=0,
+                           decode_received_reqs=2, decode_received_prompt_tokens=1000))
+        self.assertEqual(rank.outstanding(), (0, 0))
+
+    def test_forced_and_failed_sends(self):
+        from sglang.srt.managers.decode_dp_budget import DecodeDPBudget
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+
+        ctl = _make_controller(2)
+        ctl.decode_budget = DecodeDPBudget(2)
+        req = MagicMock(spec=TokenizedGenerateReqInput, input_ids=[1, 2, 3], routed_dp_rank=1)
+        with patch("sglang.srt.managers.data_parallel_controller.sock_send") as send:
+            ctl.decode_dual_scheduler(req)
+            send.assert_called_once_with(ctl.workers[1], req)
+            self.assertEqual(ctl.decode_budget.ranks[1].outstanding(), (1, 3))
+            req.routed_dp_rank = None
+            send.side_effect = ValueError("send failed")
+            with self.assertRaisesRegex(ValueError, "send failed"):
+                ctl.decode_dual_scheduler(req)
+            self.assertEqual(ctl.decode_budget.ranks[0].outstanding(), (0, 0))
 
 
 class TestLocalKvEventSources(CustomTestCase):

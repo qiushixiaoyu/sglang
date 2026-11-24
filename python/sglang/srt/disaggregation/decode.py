@@ -248,6 +248,10 @@ class DecodeReqToTokenPool:
 
     def free(self, req: Req):
         assert req.kv.holds_kv, "request must have req_pool_idx"
+        gate = getattr(req, "_full_gate", None)
+        if gate is not None:
+            gate.resolve(False)
+            del req._full_gate
         self.free_slots.append(req.kv.req_pool_idx)
         req.kv.req_pool_idx = None
 
@@ -2642,6 +2646,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            receiver = decode_req.kv_receiver
+            receipt = getattr(receiver, "full_receipt", None)
+            if receipt is not None and poll not in (KVPoll.Success, KVPoll.Failed):
+                req = decode_req.req
+                ready = receipt.contiguous
+                if ready > receipt.offered and req.kv.req_pool_idx is not None:
+                    from sglang.srt.mem_cache.storage.hf3fs.full_page_backend import (
+                        write_committed_full,
+                    )
+
+                    req._full_gate = receipt.gate
+                    write_committed_full(req, self.scheduler, ready_pages=ready)
+                    receipt.offered = getattr(
+                        getattr(req, "_full_progress", None), "submitted", 0
+                    )
             hicache_restore_status = decode_req.hicache_restore_status
             if (
                 poll == KVPoll.Failed
@@ -3205,6 +3224,10 @@ class SchedulerDisaggregationDecodeMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):
+        pool = self.token_to_kv_pool_allocator.get_kvcache()
+        writer = getattr(pool, "_async_full", None)
+        if writer is not None:
+            writer.poll()
         if self.enable_decode_hicache:
             self.tree_cache.check_hicache_events()
 

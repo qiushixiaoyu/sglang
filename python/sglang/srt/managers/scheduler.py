@@ -855,11 +855,33 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            if get_parallel().load_balance_method == "decode_dual":
+                self._fill_decode_routing_load(load)
             writer.write(load)
             return load
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
             return None
+
+    def _fill_decode_routing_load(self, load):
+        # Overlap may expose the same Req in two batches. Include incoming
+        # transfer/grammar work even before a request owns its first GPU slot.
+        live = self.collect_inflight_reqs()
+        current = getattr(self, "cur_batch_for_debug", None)
+        if current is not None:
+            live.update(current.reqs)
+        live.update(self.waiting_queue)
+        live.update(self.grammar_manager.grammar_queue)
+        prealloc = self.disagg_decode_prealloc_queue
+        for queue in (prealloc.queue, prealloc.pending_reqs, self.disagg_decode_transfer_queue.queue):
+            live.update(item.req for item in queue)
+        live.update(prealloc.retracted_queue)
+        live.update(prealloc.held_rebootstrap_reqs)
+        active = [req for req in live if not req.finished()]
+        load.decode_assigned_reqs = len(active)
+        load.decode_logical_tokens = sum(req.seqlen for req in active)
+        load.decode_received_reqs = self.decode_received_reqs
+        load.decode_received_prompt_tokens = self.decode_received_prompt_tokens
 
     def init_tokenizer(self):
         server_args = self.server_args
@@ -2114,6 +2136,12 @@ class Scheduler(
         self.session_controller.maybe_reap(now)
 
         for recv_req in recv_reqs:
+            if (
+                isinstance(recv_req, TokenizedGenerateReqInput)
+                and recv_req.decode_reservation_tokens is not None
+            ):
+                self.decode_received_reqs += 1
+                self.decode_received_prompt_tokens += recv_req.decode_reservation_tokens
             vmm_errors = None
             if get_mm().mm_feature_transport == "cuda_vmm":
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
@@ -2432,6 +2460,8 @@ class Scheduler(
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
+        self.decode_received_reqs = 0
+        self.decode_received_prompt_tokens = 0
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
         self._sched_idled = False
@@ -3951,6 +3981,14 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
+            h20_prefill_budget_ms=(
+                envs.SGLANG_H20_DP_PREFILL_BUDGET_MS.get()
+                if self.disaggregation_mode == DisaggregationMode.PREFILL
+                and get_parallel().attn_dp_enabled
+                and chunked_prefill_size
+                and self.dllm_config is None
+                else 0.0
+            ),
         )
 
         if self.chunked_req is not None:
@@ -5104,6 +5142,13 @@ class Scheduler(
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
+                writer = getattr(
+                    self.token_to_kv_pool_allocator.get_kvcache(), "_async_full", None
+                )
+                if writer is not None:
+                    writer.pins.reap()
+                    with writer.lock:
+                        idle &= not writer.active and not writer.pins.refs
                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
                 if self.decode_offload_manager is not None:
                     idle &= len(self.decode_offload_manager.ongoing_offload) == 0

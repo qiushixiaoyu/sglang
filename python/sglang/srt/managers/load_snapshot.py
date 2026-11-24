@@ -75,7 +75,7 @@ def should_use_zmq() -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
+_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "decode_dual"})
 
 
 def _tokenizer_load_snapshot_owner_caller() -> str:
@@ -209,6 +209,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     gen_throughput: float = 0.0
     cache_hit_rate: float = 0.0
     utilization: float = 0.0
+    # Unfinished logical sequences and cumulative controller receipts, sampled
+    # together. None identifies a scheduler that has not published dual load.
+    decode_assigned_reqs: Optional[int] = None
+    decode_logical_tokens: int = 0
+    decode_received_reqs: int = 0
+    decode_received_prompt_tokens: int = 0
     # cumulative counters
     total_prefill_uncached_tokens: int = 0
     total_prefill_busy_us: int = 0

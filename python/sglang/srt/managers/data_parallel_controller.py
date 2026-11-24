@@ -28,6 +28,7 @@ import zmq
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.decode_dp_budget import DecodeDPBudget
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
@@ -92,6 +93,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    DECODE_DUAL = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -169,11 +171,13 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.DECODE_DUAL: self.decode_dual_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.DECODE_DUAL,
         )
 
         self.launch_dp_size: int = get_parallel().num_dp_ranks
@@ -185,6 +189,11 @@ class DataParallelController:
             f"--dp ({self.launch_dp_size})."
         )
 
+        self.decode_budget = (
+            DecodeDPBudget(self.max_dp_size)
+            if self.load_balance_method == LoadBalanceMethod.DECODE_DUAL
+            else None
+        )
         self.dp_active: list[bool] = [True] * self.launch_dp_size + [False] * (
             self.max_dp_size - self.launch_dp_size
         )
@@ -324,7 +333,12 @@ class DataParallelController:
         if now - self._last_refresh_time < 0.02:
             return
         self._last_refresh_time = now
-        self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
+        loads = self.load_snapshot_reader.read_all()
+        if self.load_balance_method == LoadBalanceMethod.DECODE_DUAL:
+            for load in loads:
+                self.decode_budget.ranks[load.dp_rank].refresh(load)
+        else:
+            self.dp_budget.update_budget(loads)
 
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         if refresh_load_budget and self.refresh_load_budget_on_dispatch:
@@ -801,6 +815,23 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
         sock_send(self.workers[target_worker], req)
+
+    def decode_dual_scheduler(self, req):
+        if not isinstance(req, TokenizedGenerateReqInput):
+            return self.round_robin_scheduler(req)
+        inputs = req.input_ids if req.input_ids is not None else req.input_embeds
+        prompt_len = len(inputs) if inputs is not None else 0
+        req.decode_reservation_tokens = prompt_len
+        rank = req.routed_dp_rank
+        if rank is not None:
+            self.maybe_external_dp_rank_routing(req)
+        else:
+            active = [r for r in self._active_workers if self.status[r]]
+            rank = self.decode_budget.choose(active, prompt_len)
+            sock_send(self.workers[rank], req)
+        # The single controller processes both forced and automatic sends. A
+        # failed send does not create a reservation.
+        self.decode_budget.record_send(rank, prompt_len)
 
     def event_loop(self):
         while True:

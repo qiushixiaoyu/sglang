@@ -1034,7 +1034,7 @@ class SchedulerBatchResultProcessor:
                 if os.environ.get("SGLANG_FULL_ROOT"):
                     from sglang.srt.mem_cache.storage.hf3fs.full_page_backend import write_committed_full
 
-                    write_committed_full(req, self)
+                    write_committed_full(req, self, generated=True, forward_ready=result.copy_done)
             self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
 
             if req.return_logprob:

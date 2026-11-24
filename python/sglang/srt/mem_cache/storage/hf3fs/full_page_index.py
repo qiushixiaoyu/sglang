@@ -34,6 +34,10 @@ class Entry:
         return cls(*RECORD.unpack(value))
 
 
+class FullCapacityError(OSError):
+    pass
+
+
 class PageIndex:
     def __init__(self, manifest, *, provision=False, migrate=False, ttl_seconds=TTL_SECONDS):
         if not 1 <= ttl_seconds <= TTL_SECONDS:
@@ -173,6 +177,45 @@ class PageIndex:
         return self._reserve(self.db, token), token
 
     @fdb.transactional
+    def _reserve_batch(self, tr, tokens):
+        # The UUIDs are stable across commit_unknown_result retries. The
+        # transaction reserves all slots or none; no I/O has been issued yet.
+        pending = [self.base + b"w" + t for t in tokens]
+        futures = [tr[k] for k in pending]
+        previous = [v.value for v in futures]
+        if all(v is not None for v in previous):
+            return [U64.unpack(v)[0] for v in previous]
+        if any(v is not None for v in previous):
+            raise RuntimeError("partial FULL batch reservation")
+        n = len(tokens)
+        free = self.base + b"f"
+        high = self.base + b"N"
+        free_rows = list(tr.get_range_startswith(free, limit=n))
+        watermark = U64.unpack(tr[high].value)[0]
+        shortage = n - len(free_rows) - (self.cap - watermark)
+        if shortage > 0:
+            self._collect(tr, shortage)
+            free_rows = list(tr.get_range_startswith(free, limit=n))
+        fresh = n - len(free_rows)
+        if watermark + fresh > self.cap:
+            raise FullCapacityError("FULL capacity reached with no reusable slots")
+        slots = [U64.unpack(row.key[len(free):])[0] for row in free_rows]
+        slots.extend(range(watermark, watermark + fresh))
+        for row in free_rows:
+            del tr[row.key]
+        if fresh:
+            tr[high] = U64.pack(watermark + fresh)
+        for key, slot in zip(pending, slots):
+            tr[key] = U64.pack(slot)
+        return slots
+
+    def reserve_batch(self, count):
+        if not 1 <= count <= 8:
+            raise ValueError("FULL batch exceeds native ring depth")
+        tokens = [uuid.uuid4().bytes for _ in range(count)]
+        return list(zip(self._reserve_batch(self.db, tokens), tokens))
+
+    @fdb.transactional
     def _discard(self, tr, slot, token):
         pending = self.base + b"w" + token
         if tr[pending].value == U64.pack(slot):
@@ -186,9 +229,11 @@ class PageIndex:
     @fdb.transactional
     def _publish(self, tr, key, slot, token):
         live, pending = self.base + b"k" + key, self.base + b"w" + token
-        previous = tr[live].value
+        return self._finish_publish(tr, key, slot, token, live, pending, tr[live].value, tr[pending].value)
+
+    def _finish_publish(self, tr, key, slot, token, live, pending, previous, reserved):
         old = Entry.decode(previous) if previous is not None else None
-        if tr[pending].value != U64.pack(slot):
+        if reserved != U64.pack(slot):
             # A commit_unknown_result retry may see the reservation already consumed.
             return old is not None and old.publication == token
         now = now_ms()
@@ -205,3 +250,21 @@ class PageIndex:
 
     def publish(self, key, slot, token):
         return self._publish(self.db, bytes.fromhex(key), slot, token)
+
+    @fdb.transactional
+    def _publish_batch(self, tr, keys, reservations):
+        live = [self.base + b"k" + k for k in keys]
+        pending = [self.base + b"w" + token for _, token in reservations]
+        old = [tr[k] for k in live]
+        held = [tr[k] for k in pending]
+        return [
+            self._finish_publish(tr, k, slot, token, lk, pk, prev.value, reserved.value)
+            for k, (slot, token), lk, pk, prev, reserved
+            in zip(keys, reservations, live, pending, old, held)
+        ]
+
+    def publish_batch(self, keys, reservations):
+        raw = [bytes.fromhex(k) for k in keys]
+        if len(set(raw)) != len(raw) or len(raw) != len(reservations):
+            raise ValueError("invalid FULL batch keys")
+        return self._publish_batch(self.db, raw, reservations)

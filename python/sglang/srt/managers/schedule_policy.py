@@ -4,6 +4,7 @@ import logging
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.scheduler_components.h20_prefill_quota import H20PrefillQuota
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -618,6 +619,7 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
+        h20_prefill_budget_ms: float = 0.0,
     ):
         self.page_size = page_size
         self.prefill_tile_block_m = prefill_tile_block_m
@@ -626,6 +628,10 @@ class PrefillAdder:
         self.running_batch = running_batch
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
+        self.h20_quota = (
+            H20PrefillQuota(h20_prefill_budget_ms, page_size)
+            if h20_prefill_budget_ms else None
+        )
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
@@ -1128,6 +1134,10 @@ class PrefillAdder:
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if self.h20_quota is not None:
+            _rem_tokens = self.h20_quota.limit(
+                _rem_tokens, req.prefix_len, cand_extend_input_len, 0
+            )
         _rem_tokens = self.memory_budget.fit_chunk(
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
@@ -1159,6 +1169,10 @@ class PrefillAdder:
             compute_charge=req.extend_len if self.exact_chunk_fill else None,
         )
 
+        if self.h20_quota is not None:
+            self.h20_quota.charge(req.prefix_len, new_len, 0)
+            if truncated:
+                self.rem_chunk_tokens = 0
         # Return if chunked prefill not finished
         return req if truncated else None
 
@@ -1493,10 +1507,21 @@ class PrefillAdder:
         # not needlessly split into a second chunk.
         chunk_fit_tokens = extend_len if self.exact_chunk_fill else input_tokens
         chunk_limit = self.rem_chunk_tokens
-        if chunk_limit is not None and get_exec().features.enable_encoder_swa_bounded_replay and (req.kv.req_pool_idx is None or req.is_retracted):
-            chunk_limit -= min(prefix_len, 128)
-            if chunk_limit <= 0:
-                return AddReqResult.OTHER
+        replay = 0
+        if chunk_limit is not None:
+            if get_exec().features.enable_encoder_swa_bounded_replay and (
+                req.kv.req_pool_idx is None or req.is_retracted
+            ):
+                replay = min(prefix_len, 128)
+                chunk_limit -= replay
+                if chunk_limit <= 0:
+                    return AddReqResult.OTHER
+            if self.h20_quota is not None:
+                chunk_limit = self.h20_quota.limit(
+                    chunk_limit, prefix_len, extend_len, replay
+                )
+                if chunk_limit <= 0:
+                    return AddReqResult.OTHER
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
             extend_input_len=extend_len,
@@ -1581,7 +1606,17 @@ class PrefillAdder:
             # Compute budgets are billed forward-pass tokens under exact-chunk-fill.
             compute_charge=admission.extend_len if self.exact_chunk_fill else None,
         )
+        replay_before = self.log_replay_tokens
         self._account_prefill_cache_admission(req, admission.prefix_len)
+        if self.h20_quota is not None:
+            self.h20_quota.charge(
+                admission.prefix_len,
+                admission.extend_len,
+                self.log_replay_tokens - replay_before,
+            )
+            if admission.is_chunked:
+                # Only one unfinished request can carry over to the next step.
+                self.rem_chunk_tokens = 0
 
     def preempt_to_schedule(self, req: Req) -> bool:
         """

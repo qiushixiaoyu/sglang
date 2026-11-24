@@ -153,6 +153,43 @@ class FullPages:
                 raise OSError(f"incomplete write: {f.name}")
         return self.index.publish(key, slot, token)
 
+    def write_batch(self, keys, pages):
+        """Write up to eight independent immutable pages, publishing only after every CQE."""
+        from .full_page_index import FullCapacityError
+
+        if not self.writable:
+            raise PermissionError("Prefill is a read-only consumer")
+        raw_keys = [bytes.fromhex(k) for k in keys]
+        if not 1 <= len(keys) <= 8 or len(keys) != len(pages) or len(set(raw_keys)) != len(keys):
+            raise ValueError("invalid FULL batch size or duplicate keys")
+        component_names = {f.name for f in COMPONENTS}
+        for key, page in zip(raw_keys, pages):
+            if len(key) != 32 or set(page) != component_names:
+                raise ValueError("invalid FULL key or components")
+            if any(memoryview(page[f.name]).nbytes != f.payload for f in COMPONENTS):
+                raise ValueError("invalid FULL component length")
+        # The caller has already checked that these keys are missing. A competing
+        # publisher can still win; publish_batch resolves that race transactionally.
+        seals = [marker(k, page) for k, page in zip(keys, pages)]
+        try:
+            reservations = self.index.reserve_batch(len(keys))
+        except FullCapacityError:
+            # Close to capacity, retain single-page prefix progress.
+            return [self.write(k, page) for k, page in zip(keys, pages)]
+        slots = [slot for slot, _ in reservations]
+        for f in FILES:
+            values = seals if f == MARKER else [page[f.name] for page in pages]
+            counts = self._io(f, slots, values)
+            if len(counts) != len(slots):
+                raise OSError(f"unconfirmed FULL completions: {f.name}")
+            if any(n != f.payload for n in counts):
+                # All CQEs are present; earlier component calls also drained.
+                # An exception from _io instead leaves the reservations fenced.
+                for slot, token in reservations:
+                    self.index.discard(slot, token)
+                raise OSError(f"incomplete write: {f.name}")
+        return self.index.publish_batch(keys, reservations)
+
     def read(self, keys):
         """Return whole pages only; callers stop their prefix at the first failure."""
         if self.writable:

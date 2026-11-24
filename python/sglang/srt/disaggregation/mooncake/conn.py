@@ -110,6 +110,7 @@ class TransferInfo:
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
+    full_nonce: bytes = b""
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -125,6 +126,7 @@ class TransferInfo:
             is_dummy = False
         return cls(
             room=int(msg[0].decode("ascii")),
+            full_nonce=msg[10] if len(msg) > 10 and len(msg[10]) == 32 else b"",
             endpoint=msg[1].decode("ascii"),
             dst_port=int(msg[2].decode("ascii")),
             mooncake_session_id=msg[3].decode("ascii"),
@@ -281,6 +283,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if self.pp_size > 1 and disaggregation_mode == DisaggregationMode.PREFILL
             else None
         )
+        self.full_receipts = {}
+        self.full_groups_enabled = os.environ.get("SGLANG_FULL_GROUP_READY") == "1"
         self.init_engine()
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -1344,6 +1348,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_data_indices=dst_device_kv_indices,
             dst_device_data_ptrs=dst_device_kv_ptrs,
         )
+
+    def _send_full_groups(self, req, chunk, registration, dst_pages, executor, sender):
+        # The receiver negotiates direct equal-layout PP1/CP1/attention TP1 only.
+        pages = chunk.prefill_kv_indices
+        na = NetworkAddress(req.endpoint, req.dst_port)
+        for i in range(0, len(pages), 8):
+            end = min(i + 8, len(pages))
+            traced = req.full_nonce.startswith(b"t")
+            if traced:
+                started = time.time_ns()
+            rc = self.send_kvcache(
+                req.mooncake_session_id,
+                pages[i:end],
+                registration.dst_kv_ptrs,
+                dst_pages[i:end],
+                executor,
+                dst_layer_ids=registration.dst_kv_layer_ids,
+                dst_kv_item_len=registration.dst_kv_item_len,
+                dst_attn_tp_size=registration.dst_attn_tp_size,
+            )
+            if rc:
+                return rc
+            if traced:
+                logger.info("FULL overlap send %s %d %d %d %d", req.full_nonce.decode(),
+                            (req.decode_prefix_len or 0) // 256 + (chunk.index_slice.start or 0) + i,
+                            end-i, started, time.time_ns())
+            self._send_multipart_locked(
+                na.to_tcp(),
+                [
+                    b"FULL_HBM_READY_V1",
+                    str(req.room).encode(),
+                    req.full_nonce,
+                    str(sender).encode(),
+                    str((chunk.index_slice.start or 0) + i).encode(),
+                    str(end - i).encode(),
+                ],
+                is_ipv6=na.is_ipv6,
+            )
+        return 0
 
     def send_kvcache_dcp(
         self,
@@ -2563,17 +2606,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                         ):
-                            ret = self.send_kvcache(
-                                req.mooncake_session_id,
-                                kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs,
-                                chunked_dst_kv_indice,
-                                executor,
-                                dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
-                                dst_device_kv_indices=chunked_dst_device_kv_indice,
-                                dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
-                                dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
-                            )
+                            if (
+                                self.full_groups_enabled
+                                and req.full_nonce
+                                and chunked_dst_device_kv_indice is None
+                            ):
+                                ret = self._send_full_groups(
+                                    req,
+                                    kv_chunk,
+                                    target_rank_registration_info,
+                                    chunked_dst_kv_indice,
+                                    executor,
+                                    prefill_unique_rank,
+                                )
+                            else:
+                                ret = self.send_kvcache(
+                                    req.mooncake_session_id,
+                                    kv_chunk.prefill_kv_indices,
+                                    target_rank_registration_info.dst_kv_ptrs,
+                                    chunked_dst_kv_indice,
+                                    executor,
+                                    dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
+                                    dst_device_kv_indices=chunked_dst_device_kv_indice,
+                                    dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                )
                         elif (
                             self.enable_staging
                             and staging_strategy is not None
@@ -2928,6 +2985,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._handle_aux_data(msg)
                     continue
 
+                if msg[0] == b"FULL_HBM_READY_V1":
+                    if len(msg) == 6:
+                        try:
+                            receipt = self.full_receipts.get(int(msg[1]))
+                            if receipt is not None:
+                                receipt.notify(
+                                    msg[2], int(msg[3]), int(msg[4]), int(msg[5])
+                                )
+                        except ValueError:
+                            logger.warning("Invalid FULL HBM completion range")
+                    continue
+
                 # Staging: prefill notifies a chunk written to staging buffer
                 if msg[0] == b"CHUNK_READY":
                     room = int(msg[1].decode("ascii"))
@@ -3252,6 +3321,17 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
         self.init_time = None
         super().__init__(mgr, bootstrap_addr, bootstrap_room)
 
+    def clear(self):
+        receipt = getattr(self, "full_receipt", None)
+        if (
+            receipt is not None
+            and self.kv_mgr.full_receipts.get(self.bootstrap_room) is receipt
+        ):
+            self.kv_mgr.full_receipts.pop(self.bootstrap_room)
+            if self.conclude_state == KVPoll.Failed:
+                receipt.gate.resolve(False)
+        super().clear()
+
     def _register_kv_args(self) -> bool:
         for bootstrap_info in self.bootstrap_infos:
             packed_kv_data_ptrs = b"".join(
@@ -3367,6 +3447,30 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
             return
 
         self.chunk_staging_infos = []
+        self.full_receipt = None
+        prefix = decode_prefix_len or 0
+        info = self.prefill_info
+        if (
+            self.kv_mgr.full_groups_enabled
+            and not self.kv_mgr.enable_staging
+            and info.attn_tp_size == info.attn_cp_size == info.pp_size == 1
+            and self.kv_mgr.attn_tp_size
+            == self.kv_mgr.attn_cp_size
+            == self.kv_mgr.pp_size
+            == 1
+            and self.required_prefill_response_num == 1
+            and device_kv_indices is None
+            and self.kv_mgr.kv_args.page_size == 256
+            and prefix % 256 == 0
+        ):
+            from .full_groups import Receipt
+
+            self.full_receipt = Receipt(prefix // 256, len(kv_indices))
+            stats_dir = os.environ.get("SGLANG_FULL_STATS_DIR")
+            if stats_dir and os.path.isfile(os.path.join(stats_dir, "trace-overlap")):
+                self.full_receipt.nonce = b"t" + self.full_receipt.nonce[1:]
+                self.full_receipt.gate.trace_nonce = self.full_receipt.nonce.decode()
+            self.kv_mgr.full_receipts[self.bootstrap_room] = self.full_receipt
         if (
             self.kv_mgr.enable_staging
             and self.kv_mgr._staging_ctx.allocator is not None
@@ -3398,6 +3502,11 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
                             (
                                 np.asarray(device_kv_indices, dtype=np.int32).tobytes()
                                 if not is_dummy and device_kv_indices is not None
+                                else b""
+                            ),
+                            (
+                                self.full_receipt.nonce
+                                if self.full_receipt and not is_dummy
                                 else b""
                             ),
                         ]
