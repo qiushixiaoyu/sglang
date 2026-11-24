@@ -15,7 +15,7 @@ from .rolling_cost import Reservation
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from sglang.srt.managers.borrow_control import Control, PLAN_SECONDS, open_gate
-from sglang.srt.managers.borrow_policy import Work, predict
+from sglang.srt.managers.borrow_policy import Work, choose, predict
 
 LOG = logging.getLogger("borrow.ingress")
 P = os.getenv("SGLANG_BORROW_PREFILL_URL", "http://127.0.0.1:30001").rstrip("/")

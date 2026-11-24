@@ -33,10 +33,11 @@ def _work_ms(length, prefix, fresh, revision):
     cost = 0.
     while left:
         rows = min(CHUNK,left)
-        if revision is not None:
+        budget = float(os.getenv("SGLANG_H20_DP_PREFILL_BUDGET_MS", "0"))
+        if revision is not None and budget > 0:
             reserve = min(prefix, KEEP or 128) if fresh else 0
             cap = min(CHUNK-reserve, left)
-            quota = H20PrefillQuota(float(os.environ["SGLANG_H20_DP_PREFILL_BUDGET_MS"]), PAGE)
+            quota = H20PrefillQuota(budget, PAGE)
             rows = min(left, quota.limit(cap, prefix, left, reserve))
             if rows < left:
                 rows = max(1, (prefix+rows)//PAGE*PAGE-prefix)
@@ -58,7 +59,8 @@ class WorkerRoutes:
         self.received = 0
         self.completed = deque(maxlen=64)
         self.last_recorded = None
-        self.policy_file = Path(os.environ["SGLANG_PREFILL_ROUTE_POLICY"])
+        policy = os.getenv("SGLANG_PREFILL_ROUTE_POLICY")
+        self.policy_file = Path(policy) if policy else None
 
     def snapshot(self, scheduler, load):
         queued = {}
@@ -75,7 +77,7 @@ class WorkerRoutes:
         load.prefill_route_ack = self.received
         load.prefill_route_work_ms = backlog
         load.prefill_route_done = list(self.completed)
-        if self.policy_file.read_text().strip() != "tail_peak":
+        if not self.policy_file or not self.policy_file.is_file() or self.policy_file.read_text().strip() != "tail_peak":
             return
         now = time.monotonic()
         base = tail_plan.ROUND + 1

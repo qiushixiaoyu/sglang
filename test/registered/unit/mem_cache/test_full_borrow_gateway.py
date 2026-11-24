@@ -21,7 +21,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.ctrl.db.close)
         self.client = ClientSession()
         self.addAsyncCleanup(self.client.close)
-        with patch("sglang.srt.managers.borrow_route_full.Directory") as directory:
+        with patch("sglang.srt.managers.borrow_route_full.Directory"):
             self.planner = gateway.Planner(Path(self.tmp.name), {}, self.client)
             self.planner.prefix_directory.coverage.return_value = []
 
@@ -122,6 +122,32 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             rid, _ = await gateway.Planner.offer(self.planner, self.body, now - 0.2)
             self.assertAlmostEqual(self.ctrl.ticket(rid)["deadline"], now + 0.8)
             self.planner.seal(self.planner.group)
+
+    async def test_ready_group_seals_when_every_rank_is_full(self):
+        now = time.monotonic()
+        gid = self.ctrl.create(now)
+        rid = self.ctrl.offer(gid, 0, 257, now)
+        self.assertTrue(self.ctrl.begin_prepare(rid, 0, 257))
+        self.assertTrue(self.ctrl.ready(rid, 0, 257, 0))
+        self.planner.calib = dict(
+            local=dict(f_short=1, f_long=1, f_history=0, tail=1, tail_history=0),
+            expert_shares=[[0.25, 0.1]] * 40,
+            weights=[1, 1, 1, 1, 1],
+            heldout_count=1,
+            max_rows=1024,
+            max_requests=1,
+            margin_ms=1,
+        )
+        self.planner.group = dict(
+            id=gid,
+            start=now,
+            offers={rid: None},
+            states={r: [1, 257, 1024, 1024, 0] for r in range(8)},
+            timer=asyncio.get_running_loop().call_later(10, lambda: None),
+        )
+        self.planner.seal_if_full()
+        self.assertIsNone(self.planner.group)
+        self.assertEqual(self.ctrl.ticket(rid)["phase"], "sealed")
 
     async def test_already_bound(self):
         self.body["routed_dp_rank"] = 3
