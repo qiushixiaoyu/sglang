@@ -295,3 +295,5 @@ workload seed for performance evaluation. Collection performs synchronous CPU
 copies and runs the proposal eagerly. Restore folded proposal execution and
 turn collection off for throughput comparisons; a lower training ECE alone does
 not establish a serving speedup.
+
+The [shared FULL and SWA serving example](full_1p2d/README.md) configures one Prefill group and two Decode groups with rolling 3FS restores, compact B4 verification and optional Decode-local Prefill.
