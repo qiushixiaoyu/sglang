@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -122,6 +123,10 @@ class SchedulerBatchResultProcessor:
         for req in batch.reqs:
             req.time_stats.set_decode_prebuilt_finish_time()
             req.update_finish_state()
+            if os.environ.get("SGLANG_FULL_ROOT"):
+                from sglang.srt.mem_cache.storage.hf3fs.full_page_backend import write_committed_full
+
+                write_committed_full(req, self)
             if req.finished():
                 req.time_stats.set_quick_finish_time()
                 if get_memory().enable_hisparse:
@@ -1026,6 +1031,10 @@ class SchedulerBatchResultProcessor:
                 from sglang.srt.model_executor.swa_host_snapshot import observe_decode
 
                 observe_decode(req, self)
+                if os.environ.get("SGLANG_FULL_ROOT"):
+                    from sglang.srt.mem_cache.storage.hf3fs.full_page_backend import write_committed_full
+
+                    write_committed_full(req, self)
             self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
 
             if req.return_logprob:

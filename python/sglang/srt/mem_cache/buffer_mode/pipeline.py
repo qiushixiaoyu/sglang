@@ -622,6 +622,8 @@ class BufferModePipeline:
         are counted and the node re-triggers on a later hit."""
         if not self._cache.enable_storage:
             return
+        if getattr(self._cache.cache_controller.storage_backend, "read_only", False):
+            return
         admitted = self._walk_admitted
         if admitted is not None:
             if node_id in admitted:

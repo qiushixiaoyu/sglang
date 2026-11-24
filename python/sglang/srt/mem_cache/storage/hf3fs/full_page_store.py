@@ -1,0 +1,193 @@
+"""Immutable four-component FULL pages with a shared slot and a last-written marker."""
+
+import hashlib
+import json
+import os
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+CHUNK = 1 << 20
+PAGE = 256
+
+
+@dataclass(frozen=True)
+class FileLayout:
+    name: str
+    payload: int
+    stride: int
+
+    @property
+    def io_bytes(self):
+        return (self.payload + 4095) // 4096 * 4096
+
+    @property
+    def per_chunk(self):
+        return CHUNK // self.stride
+
+    def offset(self, slot):
+        block, position = divmod(slot, self.per_chunk)
+        return block * CHUNK + position * self.stride
+
+    def file_bytes(self, pages):
+        return (pages + self.per_chunk - 1) // self.per_chunk * CHUNK
+
+
+COMPONENTS = (
+    FileLayout("deepseek_v4_c1", 149760, 148 * 1024),
+    FileLayout("deepseek_v4_c2", 224640, 256 * 1024),
+    FileLayout("deepseek_v4_c1_indexer", 17408, 20 * 1024),
+    FileLayout("deepseek_v4_c2_indexer", 26112, 28 * 1024),
+)
+MARKER = FileLayout("complete", 4096, 4096)
+FILES = COMPONENTS + (MARKER,)
+
+
+def plan_capacity(disks):
+    """Even placement over three disks per host; skew and in-flight I/O may hit the guard early."""
+    if len(disks) != 6:
+        raise ValueError("need both hosts' three disk reports")
+    limits = []
+    for d in disks:
+        budget, used, free = (
+            d[k] for k in ("budget_bytes", "allocated_bytes", "free_bytes")
+        )
+        if budget <= 0 or used < 0 or free < 0:
+            raise ValueError("invalid disk report")
+        limits.append(
+            max(0, min((9 * budget - 1) // 10 - used, free - 128 * 2**30 - 1))
+        )
+    available = 3 * min(limits)
+    low, high = 0, available // sum(f.payload for f in FILES) + 1
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if sum(f.file_bytes(mid) for f in FILES) <= available:
+            low = mid
+        else:
+            high = mid
+    return low
+
+
+def load_layout(root):
+    root = Path(root)
+    manifest = json.loads((root / "layout.json").read_text())
+    if manifest["format"] != "sglang-h20-full256-v1" or manifest["pages"] <= 0:
+        raise ValueError("unrecognized FULL storage layout")
+    if uuid.UUID(hex=manifest["generation"]).hex != manifest["generation"]:
+        raise ValueError("invalid FULL storage generation")
+    for f in FILES:
+        st = (root / f.name).stat()
+        if [st.st_ino, st.st_size] != manifest["files"][
+            f.name
+        ] or st.st_size != f.file_bytes(manifest["pages"]):
+            raise RuntimeError(f"FULL file changed: {f.name}")
+    return manifest
+
+
+def marker(key, payloads):
+    return (
+        b"FULLv1\0\0"
+        + bytes.fromhex(key)
+        + b"".join(hashlib.sha256(payloads[f.name]).digest() for f in COMPONENTS)
+    ).ljust(4096, b"\0")
+
+
+class FullPages:
+    def __init__(self, root, index, writable, rings):
+        self.root, self.index, self.writable, self.rings = root, index, writable, rings
+
+    @classmethod
+    def open(cls, root, writable):
+        from hf3fs_py_batch import Batch, Buffers
+
+        from .full_page_index import PageIndex
+
+        root = Path(root)
+        config = load_layout(root)
+        if config["model_layout"] != os.environ["SGLANG_SWA_HOST_LAYOUT"]:
+            raise ValueError("FULL storage model/layout namespace differs from worker")
+        index = PageIndex(config)
+        rings = {}
+        try:
+            for f in FILES:
+                ring = Batch(
+                    str(root / f.name),
+                    f.file_bytes(config["pages"]),
+                    f.io_bytes,
+                    8,
+                    not writable,
+                    f.payload,
+                )
+                rings[f.name] = ring
+        except BaseException:
+            for ring in rings.values():
+                ring.close()
+            raise
+        store = cls(root, index, writable, rings)
+        store.buffers = Buffers
+        return store
+
+    def _io(self, f, slots, buffers):
+        return self.rings[f.name].io(
+            [f.offset(i) for i in slots], self.buffers(buffers)
+        )
+
+    def write(self, key, payloads):
+        if not self.writable:
+            raise PermissionError("Prefill is a read-only consumer")
+        if len(bytes.fromhex(key)) != 32 or set(payloads) != {
+            f.name for f in COMPONENTS
+        }:
+            raise ValueError("invalid FULL key or component set")
+        if any(memoryview(payloads[f.name]).nbytes != f.payload for f in COMPONENTS):
+            raise ValueError("invalid FULL component length")
+        if self.index.lookup([key])[0] is not None:
+            return False
+        slot, token = self.index.reserve()
+        # Returned CQEs (including a short one) have been drained. A native
+        # exception may leave I/O outstanding: retain that reservation on disk.
+        for f in FILES:
+            value = marker(key, payloads) if f == MARKER else payloads[f.name]
+            if self._io(f, [slot], [value]) != [f.payload]:
+                self.index.discard(slot, token)
+                raise OSError(f"incomplete write: {f.name}")
+        return self.index.publish(key, slot, token)
+
+    def read(self, keys):
+        """Return whole pages only; callers stop their prefix at the first failure."""
+        if self.writable:
+            raise PermissionError("writer has no read rings")
+        result = []
+        for start in range(0, len(keys), 8):
+            batch = keys[start : start + 8]
+            before = self.index.entries(batch)
+            indices = [entry.slot if entry else None for entry in before]
+            n = next((i for i, s in enumerate(indices) if s is None), len(indices))
+            if n:
+                pages = [{} for _ in range(n)]
+                valid = [True] * n
+                for f in FILES:
+                    values = [bytearray(f.payload) for _ in range(n)]
+                    counts = self._io(f, indices[:n], values)
+                    if len(counts) != n:
+                        raise OSError("missing read completions")
+                    for i, (size, value) in enumerate(zip(counts, values)):
+                        valid[i] &= size == f.payload
+                        pages[i][f.name] = value
+                # Buffers are now private CPU copies. Recheck the publication ID
+                # and TTL after I/O, including same-key, same-slot ABA reuse.
+                after = self.index.entries(batch[:n])
+                for i, page in enumerate(pages):
+                    if before[i] != after[i]:
+                        return result
+                    seal = page.pop(MARKER.name)
+                    if not valid[i] or seal != marker(batch[i], page):
+                        return result
+                    result.append(page)
+            if n < len(batch):
+                break
+        return result
+
+    def close(self):
+        for ring in self.rings.values():
+            ring.close()
