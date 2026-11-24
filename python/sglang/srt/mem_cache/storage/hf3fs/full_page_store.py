@@ -93,6 +93,10 @@ def marker(key, payloads):
     ).ljust(4096, b"\0")
 
 
+class FullCapacityError(OSError):
+    pass
+
+
 class FullPages:
     def __init__(self, root, index, writable, rings):
         self.root, self.index, self.writable, self.rings = root, index, writable, rings
@@ -101,9 +105,21 @@ class FullPages:
 
     @classmethod
     def open(cls, root, writable):
+        if os.getenv("SGLANG_FULL_PACK_ROOT"):
+            from .full_pack import PackedPages
+            return PackedPages(root, writable, lambda: cls.open_legacy(root, False))
+        return cls.open_legacy(root, writable)
+
+    @classmethod
+    def open_legacy(cls, root, writable):
         from hf3fs_py_batch import Batch, Buffers
 
-        from .full_page_index import PageIndex
+        if os.getenv("SGLANG_FULL_PACK_ROOT"):
+            if writable:
+                raise ValueError("Archived FULL generations are read-only")
+            from .full_meta_client import Index as PageIndex
+        else:
+            from .full_page_index import PageIndex
 
         root = Path(root)
         config = load_layout(root)
@@ -123,6 +139,7 @@ class FullPages:
                     depth,
                     not writable,
                     f.payload,
+                    existing_only=True,
                 )
                 rings[f.name] = ring
         except BaseException:
@@ -165,7 +182,6 @@ class FullPages:
 
     def write_batch(self, keys, pages):
         """Write up to eight independent immutable pages, publishing only after every CQE."""
-        from .full_page_index import FullCapacityError
 
         if not self.writable:
             raise PermissionError("Prefill is a read-only consumer")

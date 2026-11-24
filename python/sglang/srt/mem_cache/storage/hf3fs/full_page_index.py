@@ -34,8 +34,7 @@ class Entry:
         return cls(*RECORD.unpack(value))
 
 
-class FullCapacityError(OSError):
-    pass
+from .full_page_store import FullCapacityError
 
 
 class PageIndex:

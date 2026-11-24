@@ -20,6 +20,8 @@ def control():
     return arm,path,probe=='1'
 
 def emit(kind, **fields):
+    if ROOT is None:
+        return
     device=torch.cuda.current_device()
     with (Path(ROOT)/'run_logs'/f'gpu-{device}.log').open('a') as log:
         print(json.dumps(dict(kind=kind,rank=device,**fields),separators=(',',':')),file=log)

@@ -176,14 +176,21 @@ class PrefillRoutes:
         if not keys or now<self.retry_storage_at:
             return 0
         try:
-            if self.index is None:
-                from sglang.srt.mem_cache.storage.hf3fs.full_page_index import PageIndex
-                from sglang.srt.mem_cache.storage.hf3fs.full_page_store import load_layout
-                self.index = PageIndex(load_layout(Path(os.environ["SGLANG_FULL_ROOT"])))
-            # The controller cannot wait for a storage retry during dispatch.
-            tr = self.index.db.create_transaction()
-            tr.options.set_timeout(15)
-            entries = self.index._entries(tr,keys)
+            if os.getenv("SGLANG_FULL_PACK_ROOT"):
+                if self.index is None:
+                    from sglang.srt.mem_cache.storage.hf3fs.full_meta_client import Catalog
+                    from sglang.srt.mem_cache.storage.hf3fs.full_page_store import load_layout
+                    self.index = Catalog(load_layout(Path(os.environ["SGLANG_FULL_ROOT"])))
+                entries, _ = self.index.sources(keys, timeout=0.015)
+            else:
+                if self.index is None:
+                    from sglang.srt.mem_cache.storage.hf3fs.full_page_index import PageIndex
+                    from sglang.srt.mem_cache.storage.hf3fs.full_page_store import load_layout
+                    self.index = PageIndex(load_layout(Path(os.environ["SGLANG_FULL_ROOT"])))
+                # The controller cannot wait for a storage retry during dispatch.
+                tr = self.index.db.create_transaction()
+                tr.options.set_timeout(15)
+                entries = self.index._entries(tr,keys)
             return next((i for i,v in enumerate(entries) if v is None),len(entries))*PAGE
         except Exception as exc:
             self.retry_storage_at = now+1
