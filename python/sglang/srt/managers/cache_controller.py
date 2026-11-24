@@ -62,6 +62,8 @@ def storage_model_name(
     return f"{model_name}-{tag}" if model_name else tag
 
 
+from sglang.srt.mem_cache import h2d_experiment as h2dx
+
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
@@ -70,9 +72,11 @@ class LayerLoadingEvent:
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
+        h2dx.complete(self,layer_index)
         self.load_events[layer_index].record()
 
     def wait(self, layer_index: int):
+        h2dx.first_use(self,layer_index)
         device_module.current_stream().wait_event(self.load_events[layer_index])
 
     @property
@@ -974,6 +978,7 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_op_indices(op)
         self.load_queue.clear()
         producer_event = self.layer_done_counter.events[producer_id]
+        h2dx.start(producer_event)
         producer_event.start_event.record()
 
         if self.load_fence_stream is not None:

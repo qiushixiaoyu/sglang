@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Union
@@ -679,6 +680,9 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        if os.environ.get("SGLANG_PRIME_WO_A") == "1" and not self.is_draft_worker:
+            from sglang.srt.managers.warm_wo_a import warm
+            warm(self.model)
         prepare_moe_topk(model=self.model, model_config=self.model_config)
 
         self.maybe_init_dwdp()

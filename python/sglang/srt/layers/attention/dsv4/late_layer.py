@@ -82,6 +82,7 @@ class LateLayerDPLayout:
         # Attention TP ranks own replicas of the same local token rows.
         counts = gathered.tolist()[::attn_tp_size]
         assert len(counts) == dp_gather_width()
+        batch._tt_layout = tuple(counts)
         return cls.from_counts(
             counts,
             dp_rank=dp_gather_slot(),

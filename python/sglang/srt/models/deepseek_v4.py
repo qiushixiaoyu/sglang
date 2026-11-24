@@ -43,6 +43,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.model_executor import yoco_prefill
+from sglang.srt import tail_timing
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -3455,6 +3456,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 if late_dp_layout is not None
                 else nullcontext()
             ):
+                tail_timing.pre_moe(forward_batch, self.layer_id)
                 y = self._run_moe_ffn_dp_sync(
                     late_dp_layout.pad(x) if late_dp_layout is not None else x,
                     forward_batch,
@@ -4344,6 +4346,7 @@ class DeepseekV4Model(nn.Module):
             hidden_states = token_parallel.local(hidden_states)
         state = mhc.HcState(hidden_states, prev_pre)
         for i in range(self.start_layer, self.end_layer):
+            tail_timing.layer(forward_batch, i)
             if (
                 (tail is not None and not pp_tail_active and i == self.late_layer_start)
                 or self.layers[i].engram is not None
@@ -4522,6 +4525,7 @@ class DeepseekV4Model(nn.Module):
                     token_parallel=token_parallel,
                 )
         state = state.materialized(self.layers[self.end_layer - 1].hc_cfg)
+        tail_timing.layers_done(forward_batch)
         hidden_states, prev_pre = state.residual, state.pre
         if saved_full is not None:
             attn_backend.exit_late_layer_tail(saved_full, forward_batch)
@@ -5429,6 +5433,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        tail_timing.begin(forward_batch, get_parallel().attn_dp_rank)
         input_ids, input_embeds = self.prepare_model_inputs(
             input_ids=input_ids,
             forward_batch=forward_batch,
@@ -5473,6 +5478,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
         if tail is not None:
             output.hidden_states_token_indices = tail.output_token_indices
+        tail_timing.finish(forward_batch)
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

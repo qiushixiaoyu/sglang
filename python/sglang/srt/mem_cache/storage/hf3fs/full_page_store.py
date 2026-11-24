@@ -1,5 +1,6 @@
 """Immutable four-component FULL pages with a shared slot and a last-written marker."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import json
 import os
@@ -95,6 +96,8 @@ def marker(key, payloads):
 class FullPages:
     def __init__(self, root, index, writable, rings):
         self.root, self.index, self.writable, self.rings = root, index, writable, rings
+        self.read_workers = None
+        self.read_depth = 8
 
     @classmethod
     def open(cls, root, writable):
@@ -107,6 +110,9 @@ class FullPages:
         if config["model_layout"] != os.environ["SGLANG_SWA_HOST_LAYOUT"]:
             raise ValueError("FULL storage model/layout namespace differs from worker")
         index = PageIndex(config)
+        depth = 8 if writable else int(os.getenv("SGLANG_FULL_READ_DEPTH", "8"))
+        if depth not in (8, 16, 32, 64):
+            raise ValueError("unsupported FULL read depth")
         rings = {}
         try:
             for f in FILES:
@@ -114,7 +120,7 @@ class FullPages:
                     str(root / f.name),
                     f.file_bytes(config["pages"]),
                     f.io_bytes,
-                    8,
+                    depth,
                     not writable,
                     f.payload,
                 )
@@ -124,6 +130,10 @@ class FullPages:
                 ring.close()
             raise
         store = cls(root, index, writable, rings)
+        store.read_depth = depth
+        store.read_workers = None
+        if not writable and os.getenv("SGLANG_FULL_PARALLEL_READ") == "1":
+            store.read_workers = ThreadPoolExecutor(max_workers=len(FILES), thread_name_prefix="full-read")
         store.buffers = Buffers
         return store
 
@@ -190,16 +200,50 @@ class FullPages:
                 raise OSError(f"incomplete write: {f.name}")
         return self.index.publish_batch(keys, reservations)
 
+    def _read_component(self, component, slots):
+        values = [bytearray(component.payload) for _ in slots]
+        counts = self._io(component, slots, values)
+        if len(counts) != len(slots):
+            raise OSError("missing read completions")
+        hashes = None if component == MARKER else [hashlib.sha256(value).digest() for value in values]
+        return counts, values, hashes
+
+    def _parallel_read(self, keys, before):
+        slots = [entry.slot for entry in before]
+        futures = {}
+        try:
+            for component in FILES:
+                futures[component] = self.read_workers.submit(self._read_component, component, slots)
+            columns = {component: job.result() for component, job in futures.items()}
+        finally:
+            wait(futures.values())
+        after = self.index.entries(keys)
+        pages = []
+        for i, key in enumerate(keys):
+            if before[i] != after[i] or any(columns[f][0][i] != f.payload for f in FILES):
+                break
+            seal = b"FULLv1\0\0" + bytes.fromhex(key) + b"".join(columns[f][2][i] for f in COMPONENTS)
+            if columns[MARKER][1][i] != seal.ljust(MARKER.payload, b"\0"):
+                break
+            pages.append({f.name: columns[f][1][i] for f in COMPONENTS})
+        return pages
+
     def read(self, keys):
         """Return whole pages only; callers stop their prefix at the first failure."""
         if self.writable:
             raise PermissionError("writer has no read rings")
         result = []
-        for start in range(0, len(keys), 8):
-            batch = keys[start : start + 8]
+        for start in range(0, len(keys), self.read_depth):
+            batch = keys[start : start + self.read_depth]
             before = self.index.entries(batch)
             indices = [entry.slot if entry else None for entry in before]
             n = next((i for i, s in enumerate(indices) if s is None), len(indices))
+            if n and self.read_workers is not None:
+                good = self._parallel_read(batch[:n], before[:n])
+                result.extend(good)
+                if len(good) < len(batch):
+                    break
+                continue
             if n:
                 pages = [{} for _ in range(n)]
                 valid = [True] * n
@@ -226,5 +270,7 @@ class FullPages:
         return result
 
     def close(self):
+        if self.read_workers is not None:
+            self.read_workers.shutdown(wait=True)
         for ring in self.rings.values():
             ring.close()

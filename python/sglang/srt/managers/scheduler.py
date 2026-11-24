@@ -14,6 +14,8 @@
 """A scheduler that manages a tensor parallel GPU worker."""
 
 import dataclasses
+from sglang.srt.managers import prefill_admission_trace as admission_trace
+
 import faulthandler
 import logging
 import math
@@ -857,6 +859,9 @@ class Scheduler(
             load = self.load_inquirer.get_loads()
             if get_parallel().load_balance_method in ("decode_dual","decode_dualpath"):
                 self._fill_decode_routing_load(load)
+
+            if self.prefill_routes is not None:
+                self.prefill_routes.snapshot(self, load)
             writer.write(load)
             return load
         except Exception as e:
@@ -2164,6 +2169,8 @@ class Scheduler(
                 self.decode_received_reqs += 1
                 self.decode_received_prompt_tokens += recv_req.decode_reservation_tokens
             vmm_errors = None
+            if self.prefill_routes is not None and isinstance(recv_req, TokenizedGenerateReqInput) and recv_req.prefill_route_seq:
+                self.prefill_routes.received = max(self.prefill_routes.received, recv_req.prefill_route_seq)
             if get_mm().mm_feature_transport == "cuda_vmm":
                 vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
@@ -2479,6 +2486,10 @@ class Scheduler(
 
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
+        self.prefill_routes = None
+        if get_parallel().load_balance_method == 'prefill_work':
+            from sglang.srt.managers.prefill_route import WorkerRoutes
+            self.prefill_routes = WorkerRoutes()
         self.total_prefill_busy_us = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
         self.decode_received_reqs = 0
@@ -2982,6 +2993,10 @@ class Scheduler(
         if recv_req.pp_prefetch_ticketed is True:
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
+        if recv_req.prefill_route_seq:
+            req.route_seq = recv_req.prefill_route_seq
+            req.route_prefix = recv_req.prefill_route_prefix
+            admission_trace.phase(req, "received")
 
         if mm_input_error is not None:
             req.set_finish_with_abort(
@@ -4081,6 +4096,7 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    admission_trace.waiting(req, "batch_capacity")
                     break
 
             if self.enable_hicache_storage or self.enable_lmcache:
@@ -4088,6 +4104,7 @@ class Scheduler(
                     req.cache_request_handle
                 )
                 if not prefetch_done:
+                    admission_trace.waiting(req, "storage_prefetch")
                     # skip staging requests that are ongoing prefetch
                     continue
                 # Pop the L3-loaded span. Unified cache exposes its absolute
@@ -4095,6 +4112,9 @@ class Scheduler(
                 loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
                     req.cache_request_handle
                 )
+                if admission_trace.enabled() and not getattr(req, "_route_gate_seen", False):
+                    req._route_gate_seen = True
+                    admission_trace.phase(req, "storage_gate", tokens=loaded_tokens)
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
                     req.storage_hit_start = loaded_start
@@ -4106,12 +4126,15 @@ class Scheduler(
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
+                req._route_gate_seen = False
+                admission_trace.waiting(req, "device_hit_lost")
                 continue
             if (
                 self.enable_hicache_storage
                 and buffer_pipeline is not None
                 and not buffer_pipeline.prepare_staged_prefetch(req)
             ):
+                admission_trace.waiting(req, "staging")
                 continue
             res = adder.add_one_req(
                 req,
@@ -4141,6 +4164,7 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
+                    admission_trace.waiting(req, "adder_" + res.name.lower())
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
                     req.kv.mamba_cow_src_index = None
@@ -4156,6 +4180,8 @@ class Scheduler(
             mamba_allocator.alloc_group_end()
 
         # Update waiting queue
+        if admission_trace.enabled() and adder.h20_quota is not None:
+            self._admission_budget = (adder.rem_chunk_tokens, adder.h20_quota.remaining_ms)
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
             return None, running_batch

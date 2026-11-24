@@ -549,6 +549,10 @@ class PrefillBootstrapQueue:
             entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
         ]
 
+        if bootstrapped_reqs:
+            from sglang.srt.managers import prefill_admission_trace as audit
+            for req in bootstrapped_reqs:
+                audit.phase(req, "bootstrap_exit", optimistic=req.pending_bootstrap)
         return bootstrapped_reqs
 
     def get_ready_bootstrapped_rids_for_pp(self) -> Tuple[List[str], List[str]]:
@@ -718,7 +722,11 @@ class SchedulerDisaggregationPrefillMixin:
             if last_batch is not None:
                 last_batch.prefill_chunk_processed = True
 
+        group_begin = time.perf_counter_ns()
         prefill_plan = self.get_new_batch_prefill(running_batch)
+        group_us = (time.perf_counter_ns()-group_begin)/1000
+        if prefill_plan.batch_to_run is not None and self.prefill_routes is not None:
+            logger.info("TAIL_GROUP us=%.1f", group_us)
         batch = prefill_plan.batch_to_run
         running_batch = prefill_plan.running_batch
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
@@ -744,7 +752,10 @@ class SchedulerDisaggregationPrefillMixin:
                 self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
             )
 
-            # Get the next batch to run
+            # The cutoff precedes planning, including DP synchronization.
+            from sglang.srt.managers import prefill_admission_trace as audit
+            cutoff = time.time() if audit.enabled() else None
+            self._admission_budget = None
             plan = self.get_next_disagg_prefill_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
@@ -759,6 +770,17 @@ class SchedulerDisaggregationPrefillMixin:
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
+                if self.prefill_routes is not None and batch.is_extend_in_batch:
+                    from sglang.srt.managers import tail_plan
+                    tail_plan.ROUND += 1
+                    if cutoff is not None:
+                        audit.emit("round", number=tail_plan.ROUND, cutoff=cutoff,
+                                   budget=self._admission_budget, queue=len(self.waiting_queue))
+                        for req in batch.reqs:
+                            if getattr(req, "route_seq", 0) and not getattr(req, "_route_admitted", False):
+                                req._route_admitted = True
+                                audit.phase(req, "first_batch", number=tail_plan.ROUND, cutoff=cutoff,
+                                            rows=req.extend_len, prefix=req.prefix_len)
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
@@ -1300,6 +1322,8 @@ class SchedulerDisaggregationPrefillMixin:
         for req in done_reqs:
             if isinstance(req.finished_reason, FINISH_ABORT):
                 continue
+            if self.prefill_routes is not None and getattr(req, 'route_seq', 0):
+                self.prefill_routes.completed.append(req.route_seq)
             if req.bootstrap_host == FAKE_BOOTSTRAP_HOST:
                 continue
             kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)

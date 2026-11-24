@@ -75,7 +75,7 @@ def should_use_zmq() -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "decode_dual", "decode_dualpath"})
+_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "decode_dual", "decode_dualpath", "prefill_work"})
 
 
 def _tokenizer_load_snapshot_owner_caller() -> str:
@@ -223,6 +223,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # cumulative counters
     total_prefill_uncached_tokens: int = 0
     total_prefill_busy_us: int = 0
+    prefill_tail_base: int = 0
+    prefill_tail_stamp: float = 0.0
+    prefill_tail_slots: Optional[str] = None
+    prefill_route_ack: int = 0
+    prefill_route_work_ms: float = 0.0
+    prefill_route_done: Optional[list[int]] = None
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
 

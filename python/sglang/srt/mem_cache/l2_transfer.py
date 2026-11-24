@@ -152,7 +152,13 @@ class L2TransferEngine:
         with self._submission(
             transfers, self.host_to_device_stream, "host_to_device", start_event
         ) as (transfers, completion):
+            from sglang.srt.mem_cache import h2d_rdma
             primary = transfers[0] if transfers else None
+            owner = getattr(on_layer_done, "__self__", None)
+            regions = {}
+            if getattr(owner, "exp_path", "sm") in ("rn", "check") and any(h2d_rdma.is_full(t) for t in transfers):
+                gate, gate_alias, regions, transfers = h2d_rdma.begin(self, transfers, transfer_layer_id_max,
+                                                          owner.exp_arm, owner.exp_path == "check")
             for layer_id in range(transfer_layer_id_max):
                 for transfer in transfers:
                     local_layer_id = (
@@ -174,8 +180,14 @@ class L2TransferEngine:
                         self.io_backend,
                         is_draft=transfer.is_draft,
                     )
+                if layer_id in regions:
+                    h2d_rdma.stream_wait_value32(torch.cuda.current_device(), gate_alias, layer_id+1, "FULL-H2D")
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
+            if regions:
+                retire = torch.cuda.Event()
+                retire.record()
+                self.h2d_gates.append((gate,retire))
         return completion
 
     @staticmethod

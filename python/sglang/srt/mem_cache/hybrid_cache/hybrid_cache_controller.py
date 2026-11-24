@@ -1465,11 +1465,19 @@ class HybridCacheController(BaseHiCacheController):
             return self._page_transfer_with_stable_layout(operation)
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
+        from sglang.srt.managers import prefill_calibration as calibration
+        from time import perf_counter
+        started = perf_counter() if calibration.sampling() else None
         # KV pools and KV-derived pools first — determines actual completed page count
         kv_completed_pages = super()._page_transfer(operation)
 
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         self._page_transfer_sidecar(operation, kv_completed_pages)
+        from sglang.srt.managers import prefill_admission_trace as audit
+        if audit.enabled():
+            audit.emit("host_read_done", rid=operation.handle.rid, tokens=kv_completed_pages*self.page_size)
+        if started is not None:
+            calibration.read_sample(kv_completed_pages*self.page_size, perf_counter()-started)
 
     def _page_transfer_sidecar(
         self, operation: PrefetchOperation, kv_completed_pages: int

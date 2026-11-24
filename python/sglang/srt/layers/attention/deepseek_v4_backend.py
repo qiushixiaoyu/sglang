@@ -1609,6 +1609,9 @@ class DeepseekV4AttnBackend(
             yoco_prefill.chunk_rows(total, end - n, end)
             for total, end, n in zip(totals, ends, extend_lens_cpu, strict=True)
         ]
+        forward_batch._tt_rows = selected or []
+        forward_batch._tt_front = sum(extend_lens_cpu)
+        forward_batch._fit_geometry = [(int(end-n), int(n), int(tail)) for end,n,(tail,_) in zip(ends,extend_lens_cpu,selected or ())]
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu.tolist(),

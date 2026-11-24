@@ -70,9 +70,9 @@ class FullPageReader(HiCacheStorage):
         ):
             return result
         locations = {t.name: t.host_indices[::PAGE].tolist() for t in transfers}
-        for start in range(0, len(keys), 8):
+        for start in range(0, len(keys), self.store.read_depth):
             try:
-                pages = self.store.read(keys[start : start + 8])
+                pages = self.store.read(keys[start : start + self.store.read_depth])
             except Exception as e:
                 logger.warning("FULL read incomplete after %d pages: %s", start, e)
                 break
@@ -92,7 +92,7 @@ class FullPageReader(HiCacheStorage):
                     len(pages) * sum(f.payload for f in COMPONENTS),
                     keys[start],
                 )
-            if len(pages) < min(8, len(keys) - start):
+            if len(pages) < min(self.store.read_depth, len(keys) - start):
                 break
         return result
 

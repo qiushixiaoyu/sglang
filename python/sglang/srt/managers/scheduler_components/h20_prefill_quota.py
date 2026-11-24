@@ -1,6 +1,9 @@
 """Per-rank Prefill budget using the COMM5 H20 local non-FFN time fit."""
 
 from math import isfinite
+from sglang.srt.managers import prefill_calibration as calibration
+
+from sglang.srt.model_executor import yoco_prefill
 
 from sglang.srt.model_executor import yoco_prefill
 
@@ -18,6 +21,12 @@ def row_cost_ms(history: int, rows: int) -> float:
 
 def chunk_cost_ms(total, prefix, new, replay):
     history = max(0, prefix - replay)
+    cfg = calibration.current()
+    if cfg is not None:
+        if new + replay <= 0:
+            return 0.
+        tail = yoco_prefill.chunk_rows(total, history, prefix + new)[0] if yoco_prefill.KEEP else 0
+        return calibration.compute(cfg, history, new + replay, tail)
     cost = row_cost_ms(history, new + replay)
     if yoco_prefill.KEEP and new > 0:
         tail, _ = yoco_prefill.chunk_rows(total, history, prefix + new)
@@ -33,7 +42,7 @@ class H20PrefillQuota:
     def __init__(self, budget_ms: float, page_size: int):
         if not isfinite(budget_ms) or budget_ms <= 0:
             raise ValueError("H20 prefill budget must be finite and positive")
-        self.remaining_ms = budget_ms - 12.5269723
+        self.remaining_ms = budget_ms - calibration.overhead()
         self.page_size = page_size
         self.empty = True
 

@@ -91,6 +91,7 @@ class LoadBalanceMethod(Enum):
 
     ROUND_ROBIN = auto()
     FOLLOW_BOOTSTRAP_ROOM = auto()
+    PREFILL_WORK = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
     DECODE_DUAL = auto()
@@ -170,6 +171,7 @@ class DataParallelController:
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
+            LoadBalanceMethod.PREFILL_WORK: self.prefill_work_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
             LoadBalanceMethod.DECODE_DUAL: self.decode_dual_scheduler,
@@ -211,6 +213,11 @@ class DataParallelController:
             caller="DataParallelController",
         )
         self._last_refresh_time = 0.0
+        if self.load_balance_method == LoadBalanceMethod.PREFILL_WORK:
+            if server_args.disaggregation_mode != 'prefill':
+                raise ValueError('prefill_work requires a Prefill worker')
+            from sglang.srt.managers.prefill_route import PrefillRoutes
+            self.prefill_routes = PrefillRoutes(self.max_dp_size)
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
@@ -801,6 +808,11 @@ class DataParallelController:
             f"Cannot route request: all {len(active)} active DP workers "
             "are unavailable."
         )
+
+    def prefill_work_scheduler(self, req):
+        if not isinstance(req, TokenizedGenerateReqInput):
+            return self.round_robin_scheduler(req)
+        self.prefill_routes.dispatch(self, req, sock_send)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
