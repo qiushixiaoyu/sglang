@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkabl
 
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -887,22 +888,26 @@ class DSparkWorkerV2(BaseSpecWorker):
         # afterward, invalidating out_cache_loc.
         device = self.device
         pin_memory = is_pin_memory_available(device)
+        extends, prefixes = batch.extend_lens, batch.prefix_lens
+        if batch_output.yoco_replay_lens is not None:
+            extends = [n + r for n, r in zip(extends, batch_output.yoco_replay_lens, strict=True)]
+            prefixes = [n - r for n, r in zip(prefixes, batch_output.yoco_replay_lens, strict=True)]
         ctx_lens = torch.tensor(
-            batch.extend_lens, dtype=torch.int32, pin_memory=pin_memory
+            extends, dtype=torch.int32, pin_memory=pin_memory
         ).to(device, non_blocking=True)
         draft_seq_lens = torch.tensor(
-            batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
+            prefixes, dtype=torch.int32, pin_memory=pin_memory
         ).to(device, non_blocking=True)
         positions, _ = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,
             ctx_lens,
-            int(sum(batch.extend_lens)),
+            int(sum(extends)),
         )
         state_slot = final_pos = None
         if self._kv_injector.swa_ring_size is not None:
             repeats = ctx_lens.to(torch.int64)
-            num_tokens = sum(batch.extend_lens)
+            num_tokens = sum(extends)
             state_slot = torch.repeat_interleave(
                 batch.req_pool_indices.to(device=device, dtype=torch.int64),
                 repeats,
@@ -919,11 +924,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             and batch.encoder_swa_reset is not None
         ):
             placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+            if yoco_prefill.KEEP:
+                # A new request can only consume draft history constructed in
+                # its prompt suffix. Ring ownership is per request slot.
+                placed = list(range(len(extends)))
             if placed:
                 draft_pool.set_swa_valid_from(
                     batch.req_pool_indices[placed],
                     torch.tensor(
-                        [batch.prefix_lens[i] for i in placed],
+                        [max(0, len(batch.reqs[i].full_untruncated_fill_ids) - yoco_prefill.KEEP)
+                         if yoco_prefill.KEEP else batch.prefix_lens[i] for i in placed],
                         dtype=torch.int64,
                         device=device,
                     ),
@@ -936,6 +946,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         if token_indices is not None:
+            if yoco_prefill.KEEP:
+                keep_rows = []
+                offset = 0
+                for req, start, n in zip(batch.reqs, prefixes, extends, strict=True):
+                    count, real = yoco_prefill.chunk_rows(len(req.full_untruncated_fill_ids), start, start + n)
+                    if real:
+                        keep_rows.extend(range(offset, offset + real))
+                    offset += count
+                if len(keep_rows) != offset:
+                    indices = torch.tensor(keep_rows, dtype=torch.int64, device=device)
+                    token_indices = token_indices.index_select(0, indices)
+                    target_hidden = target_hidden.index_select(0, indices)
             cache_loc = cache_loc[token_indices]
             positions = positions[token_indices]
             if state_slot is not None:

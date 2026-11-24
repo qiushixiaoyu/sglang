@@ -2,6 +2,8 @@
 
 from math import isfinite
 
+from sglang.srt.model_executor import yoco_prefill
+
 
 def row_cost_ms(history: int, rows: int) -> float:
     q = rows / 1024
@@ -14,6 +16,19 @@ def row_cost_ms(history: int, rows: int) -> float:
     )
 
 
+def chunk_cost_ms(total, prefix, new, replay):
+    history = max(0, prefix - replay)
+    cost = row_cost_ms(history, new + replay)
+    if yoco_prefill.KEEP and new > 0:
+        tail, _ = yoco_prefill.chunk_rows(total, history, prefix + new)
+        # The old non-FFN fit approximates the 20 full-row layers plus the C1
+        # writer. Use its marginal row cost for the 20 query-side layers until
+        # both stages have independent hardware calibration.
+        ctx = prefix + new - tail
+        cost += row_cost_ms(ctx, tail) - row_cost_ms(ctx, 0)
+    return cost
+
+
 class H20PrefillQuota:
     def __init__(self, budget_ms: float, page_size: int):
         if not isfinite(budget_ms) or budget_ms <= 0:
@@ -24,10 +39,8 @@ class H20PrefillQuota:
 
     def limit(self, cap: int, prefix: int, pending: int, replay: int) -> int:
         """Return an additional-token limit. The caller already reserved replay rows."""
-        history = max(0, prefix - replay)
-
         def fits(n):
-            return row_cost_ms(history, n + replay) <= self.remaining_ms
+            return chunk_cost_ms(prefix + pending, prefix, n, replay) <= self.remaining_ms
 
         if fits(min(cap, pending)):
             return cap
@@ -46,6 +59,6 @@ class H20PrefillQuota:
             return min(cap, self.page_size)
         return count
 
-    def charge(self, prefix: int, rows: int, replay: int) -> None:
-        self.remaining_ms -= row_cost_ms(max(0, prefix - replay), rows + replay)
+    def charge(self, prefix: int, rows: int, replay: int, total=None) -> None:
+        self.remaining_ms -= chunk_cost_ms(prefix + rows if total is None else total, prefix, rows, replay)
         self.empty = False

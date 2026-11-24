@@ -855,7 +855,7 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
-            if get_parallel().load_balance_method == "decode_dual":
+            if get_parallel().load_balance_method in ("decode_dual","decode_dualpath"):
                 self._fill_decode_routing_load(load)
             writer.write(load)
             return load
@@ -878,6 +878,27 @@ class Scheduler(
         live.update(prealloc.retracted_queue)
         live.update(prealloc.held_rebootstrap_reqs)
         active = [req for req in live if not req.finished()]
+        if get_parallel().load_balance_method == 'decode_dualpath':
+            from sglang.srt.managers.dualpath_policy import cost
+            if get_disagg().disaggregation_decode_enable_radix_cache:
+                from sglang.srt.managers.decode_affinity import feedback
+                load.dk_epoch = feedback.epoch
+                load.dk_done = list(feedback.events)
+                if prealloc._uses_swa_tail_prealloc():
+                    load.dk_guard = max(prealloc.token_to_kv_pool_allocator.page_size, self.sliding_window_size or 0)
+            if getattr(prealloc.token_to_kv_pool, "request_window", None) is None:
+                full,swa=prealloc._swa_aware_allocatable_token_budgets(count_retracted=True)
+            else:
+                full = prealloc._allocatable_token_budgets(count_retracted=True)
+                # DualPath charges at most three page units per request. Here a
+                # request slot owns its entire target and draft window for life.
+                swa = self.req_to_token_pool.available_size() * cost(1024)[1]
+            # Native admission remains authoritative. Subtract cold page estimates for
+            # received requests which are waiting for their initial KV allocation.
+            pending={id(item.req):item.req for queue in (prealloc.queue,prealloc.pending_reqs) for item in queue}
+            costs=[cost(len(req.origin_input_ids)) for req in pending.values() if not req.finished()]
+            load.dp_full_free=max(0,int(full)-sum(f for f,_ in costs))
+            load.dp_swa_free=max(0,int(swa)-sum(w for _,w in costs))
         load.decode_assigned_reqs = len(active)
         load.decode_logical_tokens = sum(req.seqlen for req in active)
         load.decode_received_reqs = self.decode_received_reqs
@@ -2873,6 +2894,9 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            req.decode_affinity_seq = recv_req.decode_affinity_seq
+            req.decode_affinity_parent = recv_req.decode_affinity_parent
+            req.decode_affinity_predicted = recv_req.decode_affinity_predicted
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -2891,6 +2915,8 @@ class Scheduler(
                 # Invalid request for disaggregated mode
                 if (
                     recv_req.bootstrap_room is None
+                    and not (getattr(self, "borrow", None) and recv_req.rid.startswith("borrow-")
+                             and self.borrow.control.ticket(recv_req.rid) is not None)
                     and self.transfer_backend != TransferBackend.FAKE
                 ):
                     error_msg = (
@@ -3338,6 +3364,9 @@ class Scheduler(
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if not is_retracted and getattr(self, "borrow", None) and req.rid.startswith("borrow-") and req.bootstrap_room is None:
+                self.borrow.offer(req)
+                return
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
                 req.time_stats.set_decode_prealloc_queue_entry_time()
@@ -5117,6 +5146,8 @@ class Scheduler(
         # Waiting queues: waiting + bootstrapping + preallocation + kv transfer (decode)
         if not ignore_waiting:
             idle &= len(self.waiting_queue) == 0
+            if getattr(self, "borrow", None):
+                idle &= not self.borrow.held
 
         if (
             for_health_check
@@ -5397,6 +5428,8 @@ class Scheduler(
         return inflight_batches
 
     def abort_request(self, recv_req: AbortReq):
+        if getattr(self, "borrow", None):
+            self.borrow.reap(recv_req)
         control = getattr(self, "pp_prefill_control", None)
         if control is not None:
             # Intake queues have no sender/KV owner yet, so they keep their

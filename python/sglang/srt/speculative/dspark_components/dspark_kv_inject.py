@@ -7,6 +7,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
 )
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
@@ -273,7 +274,7 @@ class TargetHiddenKvInjector:
                 "(per-token draft req_pool_indices)."
             )
         ring = pool.swa_req_ring_size
-        win = pool.sliding_window
+        win = max(pool.sliding_window, yoco_prefill.KEEP) if commit_lens is None else pool.sliding_window
         pos = positions.to(torch.int64)
         loc = swa_ring_rows(state_slot, pos, ring)
         if final_pos is not None:

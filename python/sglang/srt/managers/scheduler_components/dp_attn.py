@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
@@ -133,6 +134,8 @@ class MLPSyncBatchInfo:
     # Causal (query, key) pairs this rank attends this step.
     attention_pairs: int = 0
 
+    borrow_epoch: int = 0
+
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
@@ -158,6 +161,7 @@ class MLPSyncBatchInfo:
                 int(self.can_run_draft_cuda_graph),
                 int(self.is_health_check),
                 self.attention_pairs,
+                *([self.borrow_epoch] if yoco_prefill.BORROW else []),
             ],
             device=device,
             dtype=dtype,
@@ -177,6 +181,7 @@ class MLPSyncBatchInfo:
                 1,  # can_run_draft_cuda_graph
                 0,  # is_health_check
                 0,  # attention_pairs
+                *([0] if yoco_prefill.BORROW else []),
             ],
             device=device,
             dtype=dtype,
@@ -604,6 +609,12 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
     )
 
+    borrow = None
+    if yoco_prefill.BORROW:
+        from sglang.srt.managers.borrow_worker import worker as borrow
+        if borrow:
+            mlp_sync_info.borrow_epoch = borrow.announce()
+
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
     elif not skip_all_gather:
@@ -615,6 +626,8 @@ def prepare_mlp_sync_batch_raw(
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
     if metadata_ready:
+        if borrow and not borrow.executing:
+            borrow.epoch = int(mlp_sync_info.tp0_info_cpu[0, 11])
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
                 mlp_sync_info.tp0_info_cpu[:, 4:6],

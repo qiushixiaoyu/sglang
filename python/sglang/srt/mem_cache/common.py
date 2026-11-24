@@ -427,6 +427,9 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+        if getattr(req, "decode_affinity_seq", 0) and req.finished() and req.finished_reason.to_json()["type"] != "abort":
+            from sglang.srt.managers.decode_affinity import feedback
+            feedback.report(req)
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)

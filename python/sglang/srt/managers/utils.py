@@ -129,6 +129,7 @@ class GenerationBatchResult:
     # (`return_kv_loc_plan`): a speculative worker's own writes into the same
     # slots take their ids from it.
     kv_loc_plan: Optional[KVLocPlan] = None
+    yoco_replay_lens: Optional[list[int]] = None
 
     # PP+spec: [bs, spec_steps + 1] global node indices of the accepted path.
     # Every stage holds the KV for its own layers, so every stage has to compact

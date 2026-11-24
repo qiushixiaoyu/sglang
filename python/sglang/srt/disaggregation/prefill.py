@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import numpy as np
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -1674,6 +1675,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if request_window is None
                     else kvcache.sliding_window
                 )
+                window_size = max(window_size, yoco_prefill.KEEP)
                 window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
                 window_start = (window_start // page_size) * page_size
                 if request_window is not None:

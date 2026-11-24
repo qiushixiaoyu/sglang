@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -322,10 +323,27 @@ def build_kv_cache(
                     "--enable-hierarchical-cache."
                 )
             if getattr(model_config, "is_deepseek_v4_arch", False):
-                raise ValueError(
-                    "--disaggregation-decode-enable-radix-cache does not support "
-                    "DeepSeek-V4 (DSA) compressed KV (c4/c128/indexer) yet."
+                # In this V4.1 layout primary KV *and* index-K use the same
+                # logical FULL page id, including the ratio-2 compressed rows.
+                # SWA, draft SWA and request state travel fresh in the last P/D
+                # chunk. Their absence in the old radix path must not veto FULL.
+                supported = (
+                    os.getenv("SGLANG_DSV41_DECODE_FULL_REUSE") == "1"
+                    and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+                    and set(token_to_kv_pool.compression_ratios) == {0, 1, 2}
+                    and not token_to_kv_pool._unified_kv
+                    and page_size == 256
+                    and spec_algorithm.is_dspark()
+                    and not get_memory().enable_hisparse
+                    and parallel.pp_size == 1
+                    and get_disagg().disaggregation_transfer_backend == "mooncake"
                 )
+                if not supported:
+                    raise ValueError(
+                        "Decode compressed KV reuse requires the verified V4.1 "
+                        "paged C1/C2 Mooncake configuration."
+                    )
+                swa_gates_prefix_match = False
             if getattr(model_config, "is_hybrid_swa_compress", False):
                 raise ValueError(
                     "--disaggregation-decode-enable-radix-cache does not support "

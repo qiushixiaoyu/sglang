@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Optional
 
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+
+_observe_borrow_experts = bool(os.environ.get("SGLANG_DECODE_BORROW_DIR"))
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -289,6 +292,9 @@ def _run_mega_routed(
                 **topk_kwargs,
             )
         topk_ids = topk_output.topk_ids
+        if _observe_borrow_experts:
+            from sglang.srt.managers.borrow_experts import record
+            record(moe.layer_id, topk_ids)
         topk_weights = topk_output.topk_weights
     else:
         topk_ids = None

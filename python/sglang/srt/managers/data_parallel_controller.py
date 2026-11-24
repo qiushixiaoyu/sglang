@@ -94,6 +94,7 @@ class LoadBalanceMethod(Enum):
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
     DECODE_DUAL = auto()
+    DECODE_DUALPATH = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -172,12 +173,14 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
             LoadBalanceMethod.DECODE_DUAL: self.decode_dual_scheduler,
+            LoadBalanceMethod.DECODE_DUALPATH: lambda req: self.dualpath.submit(req),
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
             LoadBalanceMethod.DECODE_DUAL,
+            LoadBalanceMethod.DECODE_DUALPATH,
         )
 
         self.launch_dp_size: int = get_parallel().num_dp_ranks
@@ -198,6 +201,10 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
+        self.dualpath = None
+        if self.load_balance_method == LoadBalanceMethod.DECODE_DUALPATH:
+            from sglang.srt.managers.dualpath_engine import DPGroup
+            self.dualpath = DPGroup(self)
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
@@ -247,6 +254,8 @@ class DataParallelController:
                 sock_send(worker, obj)
 
     def send_control_message(self, obj):
+        if self.dualpath is not None and type(obj).__name__ == "AbortReq":
+            self.dualpath.cancel(obj)
         for i in self._active_workers[:: self.control_message_step]:
             worker = self.workers[i]
             if worker is not None:
@@ -334,6 +343,9 @@ class DataParallelController:
             return
         self._last_refresh_time = now
         loads = self.load_snapshot_reader.read_all()
+        if self.dualpath is not None:
+            for s in loads: self.dualpath.ranks[s.dp_rank].update(s)
+            return
         if self.load_balance_method == LoadBalanceMethod.DECODE_DUAL:
             for load in loads:
                 self.decode_budget.ranks[load.dp_rank].refresh(load)
@@ -835,13 +847,15 @@ class DataParallelController:
 
     def event_loop(self):
         while True:
-            while True:
+            for _ in range(64):
                 self.soft_watchdog.feed()
                 try:
                     recv_req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+            if self.dualpath is not None:
+                self.dualpath.flush()
 
 
 def run_data_parallel_controller_process(

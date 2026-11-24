@@ -99,6 +99,7 @@ class Parallel(msgspec.Struct):
                 "total_requests",
                 "total_tokens",
                 "decode_dual",
+                "decode_dualpath",
             ],
         ),
     ] = "auto"

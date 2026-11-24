@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -294,8 +295,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             ),
             ("external cache linker", cfg.enable_unified_cache_external_linker),
             ("unified memory", cfg.enable_unified_memory),
-            # Decode receives the last SWA window from prefill and never replays.
-            ("PD decode", cfg.disaggregation_mode == "decode"),
+            (
+                "PD decode without the local-Prefill request window",
+                cfg.disaggregation_mode == "decode" and not (
+                    os.environ.get("SGLANG_DECODE_BORROW_DIR")
+                    and dsv41_compact_decode_supported(cfg, model_config_of(server_args).hf_config)
+                    and cfg.tp_size == cfg.ep_size == 8
+                    and cfg.page_size == 256
+                    and cfg.speculative_dspark_block_size == 3
+                    and cfg.speculative_algorithm == "DSPARK"
+                    and cfg.enable_decoder_swa_bounded_replay
+                ),
+            ),
             # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
             (
                 "PD prefill on ROCm",

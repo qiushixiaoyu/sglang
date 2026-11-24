@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.managers.scheduler_components.h20_prefill_quota import H20PrefillQuota
@@ -922,7 +923,7 @@ class PrefillAdder:
         if get_exec().features.enable_encoder_swa_bounded_replay and (
             req.kv.req_pool_idx is None or req.is_retracted
         ):
-            replay_tokens = min(prefix_len, 128)
+            replay_tokens = min(prefix_len, yoco_prefill.KEEP or 128)
             self.log_replay_tokens += replay_tokens
             self.rem_input_tokens -= replay_tokens
             if self.rem_chunk_tokens is not None:
@@ -1170,7 +1171,7 @@ class PrefillAdder:
         )
 
         if self.h20_quota is not None:
-            self.h20_quota.charge(req.prefix_len, new_len, 0)
+            self.h20_quota.charge(req.prefix_len, new_len, 0, len(req.full_untruncated_fill_ids))
             if truncated:
                 self.rem_chunk_tokens = 0
         # Return if chunked prefill not finished
@@ -1512,7 +1513,7 @@ class PrefillAdder:
             if get_exec().features.enable_encoder_swa_bounded_replay and (
                 req.kv.req_pool_idx is None or req.is_retracted
             ):
-                replay = min(prefix_len, 128)
+                replay = min(prefix_len, yoco_prefill.KEEP or 128)
                 chunk_limit -= replay
                 if chunk_limit <= 0:
                     return AddReqResult.OTHER
@@ -1613,6 +1614,7 @@ class PrefillAdder:
                 admission.prefix_len,
                 admission.extend_len,
                 self.log_replay_tokens - replay_before,
+                len(req.full_untruncated_fill_ids),
             )
             if admission.is_chunked:
                 # Only one unfinished request can carry over to the next step.

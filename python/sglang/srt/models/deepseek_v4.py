@@ -42,6 +42,7 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -4134,7 +4135,14 @@ class DeepseekV4Model(nn.Module):
             assert config.kv_source_layer_ids, (
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
-            self.late_layer_start = max(config.kv_source_layer_ids) + 1
+            self.late_layer_start = (yoco_prefill.early_layers(config) if yoco_prefill.COMPACT else max(config.kv_source_layer_ids) + 1)
+            if yoco_prefill.COMPACT and (
+                self.late_layer_start != config.candidate_source_layer_id
+                or config.compress_ratios[self.late_layer_start] != 1
+                or get_parallel().attn_cp_size != 1
+                or self.pp_group.world_size != 1
+            ):
+                raise ValueError("Compact C1 boundary requires the V4.1 candidate source, CP1 and PP1")
             late_ratios = set(
                 config.compress_ratios[self.late_layer_start : config.num_hidden_layers]
             )
@@ -4346,6 +4354,14 @@ class DeepseekV4Model(nn.Module):
             if tail is not None and not pp_tail_active and i == self.late_layer_start:
                 # Past the last kv_source layer a layer only owes its window KV,
                 # and decode reaches back at most SWA_WINDOW positions.
+                if yoco_prefill.COMPACT:
+                    # The compressor owns both persisted C1 keys. Write against the
+                    # full metadata before changing the query layout or DP padding.
+                    layer = self.layers[i]
+                    layer._init_boundaries()
+                    source_input = mhc.combine(layer.attn_hc, state, [] if layer.self_attn.accepts_mxfp8_swizzled_input() else None)
+                    attn_backend.write_yoco_source(layer.self_attn, source_input, forward_batch)
+                    del source_input
                 saved_full = attn_backend.enter_late_layer_tail(forward_batch)
                 hidden_states = tail.rows(hidden_states)
                 prev_pre = tail.rows(prev_pre) if prev_pre is not None else None

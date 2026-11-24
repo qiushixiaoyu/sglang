@@ -1152,6 +1152,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # defaulted tail field so older IPC senders decode as selected mode.
     sampling_logprobs_mode: SamplingLogprobsMode = "selected"
     # Private controller -> scheduler receipt; external/untracked requests have None.
+    decode_affinity_seq: int = 0
+    decode_affinity_parent: Optional[str] = None
+    decode_affinity_predicted: int = 0
     decode_reservation_tokens: Optional[int] = None
 
     def wrap_pickle_fields(self):

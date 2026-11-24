@@ -4,6 +4,8 @@ from typing import Any, Optional
 import msgspec
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
+
 
 class FoldedExtend(msgspec.Struct, frozen=True):
     """An extend batch whose prefix hits start at their replay start."""
@@ -31,7 +33,7 @@ def fold_encoder_swa_replay(worker, batch) -> Optional[FoldedExtend]:
 def replay_len(prefix_len: int) -> int:
     """Cached tokens replayed in front of a hit's extend: the last SWA window.
     The prefill budget, the MLP-sync row count and the fold all read this."""
-    return min(prefix_len, 128)
+    return min(prefix_len, yoco_prefill.KEEP or 128)
 
 
 def folded_replay_rows(batch) -> int:

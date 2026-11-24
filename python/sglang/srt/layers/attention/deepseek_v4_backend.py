@@ -56,6 +56,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     ComputeDsparkWindowGather,
     swa_ring_rows,
 )
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -1600,11 +1601,21 @@ class DeepseekV4AttnBackend(
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
+        ends = seq_lens_cpu.tolist()
+        totals = forward_batch.yoco_prompt_lengths
+        if yoco_prefill.COMPACT and totals is None:
+            raise RuntimeError("Compact Prefill requires complete prompt lengths")
+        selected = None if totals is None else [
+            yoco_prefill.chunk_rows(total, end - n, end)
+            for total, end, n in zip(totals, ends, extend_lens_cpu, strict=True)
+        ]
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu.tolist(),
             tail_len=SWA_WINDOW,
             device=device,
+            selected_lengths=None if selected is None else [n for n, _ in selected],
+            window_starts=None if totals is None else [max(0, t - yoco_prefill.KEEP) for t in totals],
         )
         if self.encoder_row_floor is not None:
             # Folded hits: a tail row never reads below its request's replay start.
@@ -1653,6 +1664,10 @@ class DeepseekV4AttnBackend(
                 torch.int32
             )
         )
+        if selected is not None:
+            # A sampler placeholder may use the workspace but must never own a ring row.
+            window_layout = metadata.core_attn_metadata.request_window_layout
+            window_layout.commit_mask.logical_and_(window_layout.pos >= swa_replay_start)
         metadata.core_attn_metadata.swa_out_cache_loc = swa_out_cache_loc
         metadata.low_ratio_req_indices = torch.repeat_interleave(
             forward_batch.req_pool_indices.to(torch.int64),
@@ -2862,6 +2877,12 @@ class DeepseekV4AttnBackend(
 
     # ---- DeepSeek V4.1 ratio 1/2 compressor and indexer, torch bring-up path ----
 
+    def write_yoco_source(self, layer, x, batch):
+        n = sum(batch.extend_seq_lens_cpu)
+        pos = batch.positions[:n]
+        req = token_req_indices(batch, num_tokens=n)
+        self._low_ratio_compress(layer, x[:n], req, pos, batch)
+
     def forward_low_ratio_sources(
         self,
         *,
@@ -2876,7 +2897,8 @@ class DeepseekV4AttnBackend(
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
-        if forward_batch.encoder_swa_replay:
+        compact = self.forward_metadata.late_layer_tail if yoco_prefill.COMPACT else None
+        if forward_batch.encoder_swa_replay or compact is not None:
             run_compressor = False
         if dsa_use_prefill_cp(forward_batch) and forward_batch.forward_mode.is_extend():
             self._forward_low_ratio_sources_cp(
@@ -2896,7 +2918,7 @@ class DeepseekV4AttnBackend(
         ):
             # EP pads communication rows; compressors and indexers must only
             # write real request rows. TARGET_VERIFY has its own token layout.
-            num_tokens = sum(forward_batch.extend_seq_lens_cpu)
+            num_tokens = sum(compact.extend_seq_lens_cpu if compact is not None else forward_batch.extend_seq_lens_cpu)
             x = x[:num_tokens]
             q_lora = q_lora[:num_tokens]
             positions = positions[:num_tokens]

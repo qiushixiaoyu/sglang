@@ -224,7 +224,8 @@ class AsyncWriter:
             and self.limit >= BATCH
             and self.slab_count > 0
         )
-        alloc = processor.token_to_kv_pool_allocator.full_attn_allocator
+        allocator = processor.token_to_kv_pool_allocator
+        alloc = getattr(allocator, "full_attn_allocator", allocator)
         if type(alloc) is not PagedTokenToKVPoolAllocator or alloc.page_size != PAGE:
             raise ValueError(f"unsupported FULL allocator {type(alloc)}")
         self.pins = PagePins(alloc)

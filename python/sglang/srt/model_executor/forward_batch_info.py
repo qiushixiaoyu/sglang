@@ -38,6 +38,7 @@ import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
 from sglang.kernels.ops.attention.position import compute_position_triton
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
@@ -762,6 +763,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For ngram embedding
     ngram_embedding_info: Optional[NgramEmbeddingInfo] = None
+    yoco_prompt_lengths: Optional[List[int]] = None
     encoder_swa_replay: bool = False
     # Encoder replay folded into the extend: per-row window floor [num_tokens]
     # int64 (the request's replay start, 0 for other requests).
@@ -994,6 +996,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             batch.seq_lens_sum = int(seq_lens_cpu.sum())
 
         ret = cls(
+            yoco_prompt_lengths=(
+                [len(req.full_untruncated_fill_ids) for req in batch.reqs]
+                if yoco_prefill.COMPACT and batch.forward_mode.is_extend_without_speculative() else None
+            ),
             # Required core inputs
             forward_mode=batch.forward_mode,
             batch_size=len(batch.seq_lens),

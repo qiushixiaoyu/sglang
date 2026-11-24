@@ -366,6 +366,14 @@ class SchedulerBatchResultProcessor:
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
                         req.update_finish_state()
+                    local_prefill = getattr(req, "local_prefill_ticket", None) is not None
+                    local_abort = local_prefill and isinstance(req.finished_reason, FINISH_ABORT)
+                    if local_prefill and not local_abort and sampling_mask_finish_reason is None:
+                        from sglang.srt.mem_cache.storage.hf3fs.full_page_backend import write_committed_full
+                        from sglang.srt.model_executor.swa_host_snapshot import publish_prefill
+
+                        write_committed_full(req, self, generated=True, forward_ready=result.copy_done)
+                        publish_prefill(req, self.token_to_kv_pool_allocator.get_kvcache())
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
@@ -382,7 +390,7 @@ class SchedulerBatchResultProcessor:
                         release_kv_cache(
                             req,
                             self.tree_cache,
-                            checkpoint=sampling_mask_finish_reason is None,
+                            checkpoint=sampling_mask_finish_reason is None and not local_abort,
                         )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:

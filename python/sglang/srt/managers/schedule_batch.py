@@ -2707,7 +2707,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 continue
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
-    def prepare_for_extend(self):
+    def prepare_for_extend(self, *, reserved=None):
         self.forward_mode = ForwardMode.EXTEND
 
         if self.is_dllm():
@@ -2769,11 +2769,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         "encoder SWA replay cannot return cached prompt logprobs"
                     )
             self.encoder_swa_reset = [
-                r.kv.req_pool_idx is None or r.is_retracted for r in reqs
+                reserved is not None or r.kv.req_pool_idx is None or r.is_retracted for r in reqs
             ]
         # Allocate memory
-        out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
-            self
+        out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = (
+            alloc_for_extend(self) if reserved is None else reserved
         )
 
         # Set fields

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
@@ -661,13 +662,14 @@ class TpModelWorker(BaseTpWorker):
                 if window is not None:
                     window.snapshot_plan = ()
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
-            if folded is not None:
+            if folded is not None and not yoco_prefill.KEEP:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,
                 )
 
                 drop_folded_rows(logits_output=logits_output, folded=folded)
             batch_result = GenerationBatchResult(
+                yoco_replay_lens=folded.replay_lens if yoco_prefill.KEEP and folded is not None else None,
                 logits_output=logits_output,
                 can_run_cuda_graph=can_run_cuda_graph,
                 expert_distribution_metrics=out.expert_distribution_metrics,
@@ -679,7 +681,7 @@ class TpModelWorker(BaseTpWorker):
                     # A folded forward also wrote the replay rows; the caller's
                     # plan covers the batch it scheduled.
                     else forward_batch.kv_loc_plan
-                    if folded is None
+                    if folded is None or yoco_prefill.KEEP
                     else self.model_runner.kv_index_translator.own_plan(batch)
                 ),
             )

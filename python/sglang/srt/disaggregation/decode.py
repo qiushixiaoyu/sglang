@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
@@ -452,6 +453,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         if (
             self.scheduler.tp_worker.is_hybrid_swa
+            and getattr(self.token_to_kv_pool, "request_window", None) is None
             and not self._uses_swa_tail_prealloc()
         ):
             # Fallback for SWA allocators that still allocate the SWA pool at
@@ -527,17 +529,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     # SWA caches expose full-attention accounting through full_* accessors.
     def _radix_full_evictable(self) -> int:
-        if self.scheduler.tp_worker.is_hybrid_swa:
+        if self.scheduler.tp_worker.is_hybrid_swa and getattr(self.token_to_kv_pool, "request_window", None) is None:
             return self.tree_cache.full_evictable_size()
         return self.tree_cache.evictable_size()
 
     def _radix_full_protected(self) -> int:
-        if self.scheduler.tp_worker.is_hybrid_swa:
+        if self.scheduler.tp_worker.is_hybrid_swa and getattr(self.token_to_kv_pool, "request_window", None) is None:
             return self.tree_cache.full_protected_size()
         return self.tree_cache.protected_size()
 
     def _radix_full_available(self) -> int:
-        if self.scheduler.tp_worker.is_hybrid_swa:
+        if self.scheduler.tp_worker.is_hybrid_swa and getattr(self.token_to_kv_pool, "request_window", None) is None:
             return self.token_to_kv_pool_allocator.full_available_size()
         return self.token_to_kv_pool_allocator.available_size()
 
@@ -549,6 +551,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if window_size is None or window_size <= 0:
             return seq_len
 
+        window_size = max(window_size, yoco_prefill.KEEP)
         page_size = self.token_to_kv_pool_allocator.page_size
         if get_disagg().disaggregation_decode_enable_radix_cache:
             # Keep enough SWA before the page-aligned radix-cache insert
@@ -787,7 +790,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _match_prefix_and_lock(self, req: Req) -> DecodePrefixMatch:
         max_prefix_len = None
-        if self._uses_swa_tail_prealloc():
+        if getattr(self.token_to_kv_pool, "request_window", None) is not None:
+            # Normal P/D always transfers a fresh request-owned tail.
+            page = self.token_to_kv_pool_allocator.page_size
+            end = self._pre_alloc_fill_len(req)
+            max_prefix_len = max(0, end - max(self.token_to_kv_pool.sliding_window, yoco_prefill.KEEP)) // page * page
+        elif self._uses_swa_tail_prealloc():
             fill_len = self._pre_alloc_fill_len(req)
             max_prefix_len = fill_len - self._swa_tail_len(fill_len)
         # Match and lock only reusable FULL KV. The entire SWA tail must be
@@ -1543,6 +1551,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     extra_reserved_reqs=num_device_preallocated + 1,
                 )
             decode_req.req.kv.cache_protected_len = total_prefix_len
+            if getattr(decode_req.req,"decode_affinity_seq",0):
+                logger.info("DK_MATCH seq=%d rank=%d input=%d hint=%d l1=%d protocol=%d",
+                            decode_req.req.decode_affinity_seq,get_parallel().dp_rank,origin_input_len,
+                            decode_req.req.decode_affinity_predicted,prefix_len,total_prefix_len)
 
             page_size = self.token_to_kv_pool_allocator.page_size
             kv_transfer_page_size = page_size
@@ -1580,9 +1592,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ]
 
             def _swa_payload():
-                window_size = self.scheduler.sliding_window_size
+                window = getattr(self.token_to_kv_pool, "request_window", None)
+                window_size = self.scheduler.sliding_window_size if window is None else self.token_to_kv_pool.sliding_window
+                window_size = max(window_size, yoco_prefill.KEEP)
                 window_start = max(total_prefix_len, seq_len - window_size)
                 window_start = page_align_floor(window_start, page_size)
+                if window is not None:
+                    return window.page_indices(decode_req.req.kv.req_pool_idx, window_start, seq_len)
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx, window_start:seq_len
                 ]
@@ -1745,6 +1761,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.transfer_queue.staging_handler.register_decode_req(
                 decode_req.req.bootstrap_room, decode_req
             )
+        if getattr(decode_req.req,"decode_affinity_seq",0):
+            args=self.kv_manager.kv_args
+            sizes={f"{i}/{k}":len(indices)*sum(lens) for i,(k,indices,lens) in
+                   enumerate(zip(args.state_types,state_indices or (),args.state_item_lens)) if indices is not None}
+            if not getattr(self,"_dk_layout_logged",False):
+                logger.info("DK_LAYOUT primary=%d draft_entries=%d states=%s",sum(args.kv_item_lens),
+                            args.num_draft_entries,[(str(k),sum(lens)) for k,lens in zip(args.state_types,args.state_item_lens)])
+                self._dk_layout_logged=True
+            logger.info("DK_DEST seq=%d pages=%d primary=%d states=%s",decode_req.req.decode_affinity_seq,
+                        len(page_indices), len(page_indices)*sum(args.kv_item_lens),sizes)
         decode_req.kv_receiver.send_metadata(
             page_indices,
             decode_req.metadata_buffer_index,
@@ -1877,6 +1903,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _active_req_count(self, extra_reserved_reqs: int = 0) -> int:
         return (
             len(self.scheduler.running_batch.reqs)
+            + len(self.scheduler.borrow.held if getattr(self.scheduler,"borrow",None) else ())
             + sum(not r.host_staged for r in self.transfer_queue.queue)
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs
@@ -2092,6 +2119,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             "req_pool_indices is full! There is a bug in memory estimation."
         )
 
+        if getattr(self.token_to_kv_pool, "request_window", None) is not None:
+            # The request now owns this slot. Clear stale C2 pairs before either
+            # a P/D sender may write into it or a local EXTEND starts.
+            self.token_to_kv_pool.clear_request_scoped_state(req.kv.req_pool_idx)
         fill_len = self._pre_alloc_fill_len(req)
         req.kv.kv_committed_len = fill_len
 
@@ -2481,6 +2512,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        pool = self.scheduler.token_to_kv_pool_allocator.get_kvcache()
+        window = getattr(pool, "request_window", None)
+        if window is not None:
+            req = decode_req.req
+            slot = torch.tensor([req.kv.req_pool_idx], device=window.tags.device)
+            end = self.scheduler.disagg_decode_prealloc_queue._rebootstrap_prefill_len(req)
+            positions = torch.arange(max(0, end - yoco_prefill.KEEP), end, device=slot.device)
+            window.reset(slot)
+            window.tags[:, window.row_loc(slot, positions)] = positions
 
         # Case 3: Success - commit the transfer
         # PD true-retraction rebootstrap: the prefill recomputed the prefix KV
@@ -2929,6 +2969,11 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
 
+        self.borrow = None
+        if yoco_prefill.BORROW:
+            from sglang.srt.managers.borrow_worker import BorrowWorker
+            self.borrow = BorrowWorker(self)
+
         while True:
             if self.gracefully_exit:
                 break
@@ -2941,6 +2986,8 @@ class SchedulerDisaggregationDecodeMixin:
             self.ingest_requests()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if self.borrow and self.borrow.run():
                 continue
             self.process_decode_queue()
 
@@ -2976,6 +3023,11 @@ class SchedulerDisaggregationDecodeMixin:
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        self.borrow = None
+        if yoco_prefill.BORROW:
+            from sglang.srt.managers.borrow_worker import BorrowWorker
+            self.borrow = BorrowWorker(self)
+
         while True:
             if self.gracefully_exit:
                 break
@@ -2988,6 +3040,8 @@ class SchedulerDisaggregationDecodeMixin:
             self.ingest_requests()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if self.borrow and self.borrow.run(pop_and_process):
                 continue
             self.process_decode_queue()
 
@@ -3159,7 +3213,8 @@ class SchedulerDisaggregationDecodeMixin:
 
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
 
-        num_not_used_batch = batch_size - curr_batch_size
+        borrow = getattr(self,"borrow",None)
+        num_not_used_batch = batch_size - curr_batch_size - (len(borrow.held) if borrow else 0)
 
         # pop req from waiting queue
         can_run_list: List[Req] = []

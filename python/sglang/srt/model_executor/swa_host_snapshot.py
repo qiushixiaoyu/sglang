@@ -8,6 +8,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import torch
 
+from sglang.srt.model_executor import yoco_prefill
 from sglang.srt.mem_cache.utils import get_hash_str, storage_namespace_seed
 
 logger = logging.getLogger(__name__)
@@ -69,13 +70,17 @@ def prepare_restore(batch, runner):
     win = pool.request_window
     if win is None:
         return
-    layers = max(runner.model_config.hf_config.kv_source_layer_ids) + 1
+    layers = yoco_prefill.early_layers(runner.model_config.hf_config)
     for i, (req, reset, b, n) in enumerate(zip(batch.reqs, batch.encoder_swa_reset, batch.prefix_lens, batch.extend_lens)):
+        if getattr(req, "local_prefill_ticket", None):
+            # Local admission includes the full replay. Never block the shared
+            # Decode boundary on a remote snapshot lookup.
+            continue
         if not reset or not b or b % PAGE:
             continue
         # An early-layer snapshot alone cannot populate the decoder's transferred
         # historical tail when the new suffix has fewer than one window of rows.
-        if n < WINDOW:
+        if n < (yoco_prefill.KEEP or WINDOW):
             logger.info("swa_host folded reason=short_tail boundary=%d suffix=%d", b, n)
             continue
         url = address(pool, req, req.full_untruncated_fill_ids, b, layers)
@@ -99,7 +104,7 @@ def prepare_restore(batch, runner):
         win.tags[:layers, loc] = positions
         batch.encoder_swa_reset[i] = False
         if getattr(batch, "prefill_stats", None) is not None:
-            batch.prefill_stats.log_replay_tokens -= min(b, WINDOW)
+            batch.prefill_stats.log_replay_tokens -= min(b, yoco_prefill.KEEP or WINDOW)
         logger.info("swa_host restored boundary=%d owner=%s bytes=%d suffix=%d", b, owner, size, n)
 
 
@@ -108,7 +113,7 @@ def plan_captures(batch, runner, scheduled_prefixes):
     win = pool.request_window
     if not URL or win is None or not batch.forward_mode.is_extend_without_speculative():
         return
-    layers = max(runner.model_config.hf_config.kv_source_layer_ids) + 1
+    layers = yoco_prefill.early_layers(runner.model_config.hf_config)
     plan = []
     offset = 0
     # Early layer workspace: the history for each request, then all extend rows.
@@ -150,12 +155,21 @@ def observe_decode(req, processor):
     b = committed // PAGE * PAGE
     old = getattr(req, "_swa_decode_boundary", (len(req.origin_input_ids) // PAGE) * PAGE)
     if b > old:
-        slots = processor.req_to_token_pool.req_to_token[req.kv.req_pool_idx, b-WINDOW:b].long()
-        loc = pool.translate_loc_from_full_to_swa(slots).long()
-        if torch.all(loc > 0).item():
-            layers = max(processor.model_config.hf_config.kv_source_layer_ids) + 1
+        layers = yoco_prefill.early_layers(processor.model_config.hf_config)
+        window = getattr(pool, "request_window", None)
+        if window is None:
+            slots = processor.req_to_token_pool.req_to_token[req.kv.req_pool_idx, b-WINDOW:b].long()
+            loc = pool.translate_loc_from_full_to_swa(slots).long()
+            valid = torch.all(loc > 0)
+            buffers = pool.swa_kv_pool.kv_buffer
+        else:
+            positions = torch.arange(b-WINDOW, b, device=window.tags.device)
+            loc = window.row_loc(req.kv.req_pool_idx, positions)
+            valid = torch.all(window.tags[:layers, loc] == positions)
+            buffers = window.state.kv_buffer
+        if valid.item():
             tensor = torch.stack([read_rows(buf, loc, pool.kv_layout)
-                                  for buf in pool.swa_kv_pool.kv_buffer[:layers]])
+                                  for buf in buffers[:layers]])
             req._swa_decode_candidate = (b, tensor)
             req._swa_decode_boundary = b
     if req.finished() and (candidate := getattr(req, "_swa_decode_candidate", None)):
