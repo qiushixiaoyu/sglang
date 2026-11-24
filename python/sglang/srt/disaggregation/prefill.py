@@ -1598,6 +1598,10 @@ class SchedulerDisaggregationPrefillMixin:
                 state_indices = state_indices_for_request(self, req, end_idx)
                 value = computer.compute(page_indices_gpu, state_indices)
             self.disagg_metadata_buffers.set_kv_checksum(req, value)
+        if last_chunk and getattr(req, "_swa_host_candidate", None) is not None:
+            from sglang.srt.model_executor.swa_host_snapshot import publish_prefill
+
+            publish_prefill(req, self.token_to_kv_pool_allocator.get_kvcache())
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
 
     def _send_kv_chunk(

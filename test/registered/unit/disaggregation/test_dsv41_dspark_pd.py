@@ -102,12 +102,12 @@ class TestDSV41DSparkPD(CustomTestCase):
             ) as verify_mode,
         ):
             for role in ("prefill", "decode"):
-                for dp_size in (1, 8):
+                for dp_size in (1, 4, 8):
                     with self.subTest(role=role, dp_size=dp_size):
                         cfg.disaggregation_mode = role
                         cfg.dp_size = dp_size
                         cfg.attn_dp_size = dp_size
-                        if dp_size == 1:
+                        if dp_size in (1, cfg.tp_size):
                             hook.validate_deepseek_v41_features(object())
                         else:
                             with self.assertRaisesRegex(

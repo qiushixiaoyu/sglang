@@ -1022,6 +1022,10 @@ class SchedulerBatchResultProcessor:
                 self._handle_sampling_mask_abort(req)
                 continue
 
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                from sglang.srt.model_executor.swa_host_snapshot import observe_decode
+
+                observe_decode(req, self)
             self._handle_finish_state_updated_req(req, batch, result, i, logits_output)
 
             if req.return_logprob:

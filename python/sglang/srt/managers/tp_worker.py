@@ -621,7 +621,11 @@ class TpModelWorker(BaseTpWorker):
 
                 if self.model_runner.attn_backend.folds_encoder_swa_replay:
                     # Hits extend from their replay start, rebuilding the window in-pass.
+                    from sglang.srt.model_executor.swa_host_snapshot import plan_captures, prepare_restore
+
+                    prepare_restore(batch, self.model_runner)
                     folded = fold_encoder_swa_replay(self, batch)
+                    plan_captures(batch if folded is None else folded.batch, self.model_runner, batch.prefix_lens)
                 else:
                     # Replay reads restored main/indexer KV before the normal extend.
                     run_encoder_swa_replay(self, batch)
@@ -652,6 +656,10 @@ class TpModelWorker(BaseTpWorker):
                 forward_batch,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
+            if get_exec().features.enable_encoder_swa_bounded_replay:
+                window = self.model_runner.token_to_kv_pool.request_window
+                if window is not None:
+                    window.snapshot_plan = ()
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (

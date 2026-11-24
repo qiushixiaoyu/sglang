@@ -272,7 +272,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "prefill CUDA graphs",
                 cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
             ),
-            ("DP attention", attn_dp_enabled_of(cfg)),
+            (
+                "DP attention outside CUDA attention TP1 MegaMoE",
+                attn_dp_enabled_of(cfg) and not (
+                    get_platform().is_cuda and cfg.attn_dp_size == cfg.tp_size
+                    and cfg.attn_cp_size == 1 and cfg.pp_size == 1
+                    and cfg.moe_a2a_backend == "megamoe"
+                ),
+            ),
             (
                 "encoder replay CP outside CUDA interleave prefill",
                 cfg.attn_cp_size > 1
@@ -385,7 +392,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
             ),
             # input_ids_global is a DP-wide gather, so the tail slice cannot apply.
-            ("DP attention", attn_dp_enabled_of(cfg)),
+            (
+                "DP attention outside CUDA attention TP1 MegaMoE",
+                attn_dp_enabled_of(cfg) and not (
+                    get_platform().is_cuda and cfg.attn_dp_size == cfg.tp_size
+                    and cfg.attn_cp_size == 1 and cfg.pp_size == 1
+                    and cfg.moe_a2a_backend == "megamoe"
+                ),
+            ),
         )
         for feature, enabled in incompatible:
             if enabled:

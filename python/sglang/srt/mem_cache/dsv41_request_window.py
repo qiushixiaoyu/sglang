@@ -283,3 +283,7 @@ class RequestWindow:
             layout=self.state.kv_layout,
         )
         self.tags[layer, dst] = layout.pos
+        if getattr(self, "snapshot_plan", None):
+            from sglang.srt.model_executor.swa_host_snapshot import capture_layer
+
+            capture_layer(self, layer)

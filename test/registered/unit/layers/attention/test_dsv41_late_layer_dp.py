@@ -37,7 +37,9 @@ def _batch(dp_size, rank, mode, non_padded=512):
         dp_local_start_pos=torch.tensor(rank * 512),
         dp_local_num_tokens=torch.tensor(512),
         num_token_non_padded=torch.tensor(non_padded, dtype=torch.int32),
-        num_token_non_padded_cpu=non_padded,
+        global_num_token_non_padded_cpu=non_padded,
+        global_num_token_non_padded=torch.tensor(non_padded) if non_padded is not None else None,
+        global_num_tokens_padded_cpu=None,
     )
 
 

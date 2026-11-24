@@ -105,7 +105,7 @@ class LateLayerDPLayout:
         if batch.dp_padding_mode.is_max_len():
             counts = [max(counts)] * len(counts)
         non_padded = batch.num_token_non_padded
-        non_padded_cpu = batch.num_token_non_padded_cpu
+        non_padded_cpu = batch.global_num_token_non_padded_cpu
         return cls(
             local_rows=local_rows,
             dp_rank=dp_rank,
@@ -155,7 +155,12 @@ class LateLayerDPLayout:
             dp_local_start_pos=None,
             dp_local_num_tokens=None,
             num_token_non_padded=self.num_token_non_padded,
-            num_token_non_padded_cpu=self.num_token_non_padded_cpu,
+            global_num_token_non_padded_cpu=self.num_token_non_padded_cpu,
+            global_num_token_non_padded=(
+                batch.global_num_token_non_padded.clamp(max=self.local_rows)
+                if batch.global_num_token_non_padded is not None else None
+            ),
+            global_num_tokens_padded_cpu=self.counts,
         )
         saved = {name: getattr(batch, name) for name in updates}
         try:
