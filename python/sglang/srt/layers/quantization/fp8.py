@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch.nn import Module
@@ -2522,7 +2524,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: Module) -> None:
         backend = getattr(layer, "fused_moe_backend", None)
         if backend is not None:
-            backend.prepare_weights(layer)
+            if os.environ.get("SGLANG_H20_PREFILL_R8_LAYOUT") and backend.config.num_experts == 384:
+                from sglang.srt.eplb.h20_prefill import prepare
+                prepare(backend, layer)
+            else:
+                backend.prepare_weights(layer)
             return
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)

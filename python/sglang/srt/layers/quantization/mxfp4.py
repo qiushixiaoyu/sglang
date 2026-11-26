@@ -635,7 +635,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer):
         backend = getattr(layer, "fused_moe_backend", None)
         if backend is not None:
-            backend.prepare_weights(layer)
+            if os.environ.get("SGLANG_H20_PREFILL_R8_LAYOUT") and backend.config.num_experts == 384:
+                from sglang.srt.eplb.h20_prefill import prepare
+                prepare(backend, layer)
+            else:
+                backend.prepare_weights(layer)
             return
         if self.use_marlin and not self.use_mega_moe:
             from sglang.srt.layers.quantization.marlin_utils import (
