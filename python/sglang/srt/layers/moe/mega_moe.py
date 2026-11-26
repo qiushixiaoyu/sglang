@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 
+_h20_deepinfer = int(os.environ.get("SGLANG_H20_EP16_REPLICAS", "0")) != 0
 _h20_prefill_r8 = bool(os.environ.get("SGLANG_H20_PREFILL_R8_LAYOUT"))
 _observe_borrow_experts = bool(os.environ.get("SGLANG_DECODE_BORROW_DIR"))
 
@@ -241,8 +242,8 @@ def forward_mega_moe(
         _h20_prefill_r8 and moe.config.n_routed_experts == 384
         and not getattr(moe, "is_nextn", False)
     )
-    if prefill_r8 and getattr(moe.experts, "fused_moe_backend", None) is None:
-        raise RuntimeError("H20 Prefill R8 requires the SM90 FP4 MegaMoE provider")
+    if (prefill_r8 or _h20_deepinfer) and getattr(moe.experts, "fused_moe_backend", None) is None:
+        raise RuntimeError("H20 expert placement requires the SM90 FP4 MegaMoE provider")
     defer_shared = prefill_r8 and 0 <= moe.layer_id < 20
     if defer_shared and (fused_shared or fork_mega_moe):
         raise RuntimeError("H20 Prefill K1 requires eager, unfused shared experts")
@@ -327,6 +328,9 @@ def _run_mega_routed(
                 moe.config.n_routed_experts == 384 and not getattr(moe, "is_nextn", False)):
             from sglang.srt.eplb.h20_prefill import route_and_run
             return route_and_run(moe, backend, hidden_states, topk_output)
+        if _h20_deepinfer:
+            from sglang.srt.eplb.deepinfer_sm90.runtime import route
+            topk_output = route(backend, topk_output)
         return backend.forward(moe.experts, hidden_states, topk_output)
 
     return run_mega_routed_experts(

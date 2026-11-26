@@ -638,6 +638,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if os.environ.get("SGLANG_H20_PREFILL_R8_LAYOUT") and backend.config.num_experts == 384:
                 from sglang.srt.eplb.h20_prefill import prepare
                 prepare(backend, layer)
+            elif int(os.environ.get("SGLANG_H20_EP16_REPLICAS", "0")):
+                from sglang.srt.eplb.deepinfer_sm90.runtime import prepare_weights
+                prepare_weights(backend, layer)
             else:
                 backend.prepare_weights(layer)
             return

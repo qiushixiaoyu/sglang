@@ -347,6 +347,7 @@ class ModelRunner:
         self.model_config = model_config
         self.dist_port = nccl_port
         self.server_args = server_args
+        self._h20_ep16_eplb = int(os.environ.get("SGLANG_H20_EP16_REPLICAS", "0")) != 0
         self.is_draft_worker = is_draft_worker
         # The process entry published; a draft runner is not one (it must not
         # clobber the target's config), so only the target checks.
@@ -1758,6 +1759,9 @@ class ModelRunner:
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
+        if self._h20_ep16_eplb and not self.is_draft_worker:
+            from sglang.srt.eplb.deepinfer_sm90.runtime import advance
+            advance()
         self.forward_pass_id += 1
 
         # Try msprob debugger
