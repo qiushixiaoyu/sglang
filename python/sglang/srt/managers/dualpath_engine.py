@@ -3,7 +3,8 @@ import logging,os,time
 from collections import deque
 from sglang.srt.managers.decode_affinity import input_keys
 from pathlib import Path
-from sglang.srt.managers.dualpath_policy import Ledger,window,place
+from sglang.srt.managers.dualpath_policy import Ledger,window,place,cost
+from sglang.srt.managers.attention_policy import choose
 from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
 log=logging.getLogger(__name__)
 class DPGroup:
@@ -20,7 +21,7 @@ class DPGroup:
     def control(self):
         if time.monotonic()>=self.poll_at:
             v=self.path.read_text().strip()
-            assert v in ('rr','dualpath','dualpath_hbm')
+            assert v in ('rr','dualpath','dualpath_hbm','attention')
             if v!=self.mode:
                 assert not self.fifo
                 self.mode=v
@@ -71,7 +72,10 @@ class DPGroup:
             req,n,keys,parent=self.fifo[0]
             now = time.monotonic()
             hits = {r:self.ranks[r].hints.prefix(keys,n,now) for r in states} if keys and self.mode == "dualpath_hbm" else {}
-            r,why=place(states,n,z,self.next,len(self.ranks),hits)
+            if self.mode == "attention":
+                r,why=choose(states,n,self.next,len(self.ranks),cost(n))
+            else:
+                r,why=place(states,n,z,self.next,len(self.ranks),hits)
             if r is None:break
             self.send(req,r,n,why,z/(100*len(states)),keys,parent,hits.get(r,0));self.fifo.popleft()
             states[r]=self.ranks[r].state()

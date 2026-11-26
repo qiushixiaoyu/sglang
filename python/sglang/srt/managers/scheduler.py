@@ -906,6 +906,7 @@ class Scheduler(
             load.dp_swa_free=max(0,int(swa)-sum(w for _,w in costs))
         load.decode_assigned_reqs = len(active)
         load.decode_logical_tokens = sum(req.seqlen for req in active)
+        load.decode_capped_tokens = sum(min(req.seqlen, 16384) for req in active)
         load.decode_received_reqs = self.decode_received_reqs
         load.decode_received_prompt_tokens = self.decode_received_prompt_tokens
 

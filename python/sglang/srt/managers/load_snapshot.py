@@ -218,6 +218,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     dp_swa_free: int = 0
     decode_assigned_reqs: Optional[int] = None
     decode_logical_tokens: int = 0
+    decode_capped_tokens: Optional[int] = None
     decode_received_reqs: int = 0
     decode_received_prompt_tokens: int = 0
     # cumulative counters

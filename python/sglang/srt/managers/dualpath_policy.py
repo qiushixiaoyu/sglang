@@ -14,6 +14,7 @@ class Rank:
     tokens:int=0
     full:int=0
     swa:int=0
+    capped:int=0
 
 def window(states,lengths):
     """Head prefix admissible if all free slots were pooled (no fragmentation)."""
@@ -69,4 +70,7 @@ class Ledger:
         ns=[n for _,n in self.receipts]
         costs=[cost(n) for n in ns]
         return Rank(s.decode_assigned_reqs+len(ns),s.decode_logical_tokens+sum(ns),
-                    max(0,s.dp_full_free-sum(f for f,_ in costs)),max(0,s.dp_swa_free-sum(w for _,w in costs)))
+                    max(0,s.dp_full_free-sum(f for f,_ in costs)),max(0,s.dp_swa_free-sum(w for _,w in costs)),
+                    (s.decode_capped_tokens if getattr(s, "decode_capped_tokens", None) is not None
+                     else min(s.decode_logical_tokens, s.decode_assigned_reqs * 16384))
+                    + sum(min(n, 16384) for n in ns))
