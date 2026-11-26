@@ -623,6 +623,15 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+@functools.cache
+def _host_table_local_ranks(group) -> tuple[int, ...]:
+    """Ranks that can open each other's memfds on this host/PID namespace."""
+    with open("/proc/sys/kernel/random/boot_id") as boot_id:
+        identity = (boot_id.read().strip(), os.readlink("/proc/self/ns/pid"))
+    identities = group.all_gather_object(identity)
+    return tuple(rank for rank, value in enumerate(identities) if value == identity)
+
+
 class _HostTable:
     """Host-memory backing for one engram table ('shared' or 'per_rank' layout).
 
@@ -666,8 +675,7 @@ class _HostTable:
             _drop_page_cache_once("before pre-faulting the per-rank shard")
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if layout == "shared":
-            # Every rank holds the fd before rank 0 continues; the /proc path only
-            # resolves while rank 0 keeps its descriptor.
+            # Every rank holds its local owner's fd before loading starts.
             group.barrier()
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
@@ -676,20 +684,25 @@ class _HostTable:
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
+        local_ranks = _host_table_local_ranks(self.group)
+        self.local_rank = local_ranks.index(self.group.rank_in_group)
+        self.local_size = len(local_ranks)
+        owner_rank = local_ranks[0]
         owner = None
-        if self.group.rank_in_group == 0:
+        if self.local_rank == 0:
             fd = os.memfd_create(name, 0)
             os.ftruncate(fd, nbytes)
             owner = (os.getpid(), fd)
-        pid, owner_fd = self.group.broadcast_object(owner, src=0)
-        if self.group.rank_in_group == 0:
+        owners = self.group.all_gather_object(owner)
+        pid, owner_fd = owners[owner_rank]
+        if self.local_rank == 0:
             return fd
         try:
             return os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
         except OSError as e:
             raise RuntimeError(
-                "engram host table: cannot open rank 0's memfd through /proc; the "
-                "TP ranks must share a PID namespace"
+                f"engram host table: cannot open local owner rank {owner_rank}'s "
+                "memfd through /proc; shared ranks must share a host/PID namespace"
             ) from e
 
     def _collapse(self, tries: int = 3) -> None:
@@ -751,8 +764,9 @@ class EngramEmbedding(nn.Module):
 
     Rows are sharded over the TP group in device memory; with
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
-    one shared copy or one shard per rank (see _HostTable). Loading is sharded
-    in every layout: a rank writes only its own row range.
+    one shared copy per host/PID namespace or one shard per rank (see _HostTable).
+    Loading partitions each shared copy across its local ranks; other layouts
+    partition the table across the whole TP group.
     """
 
     def __init__(self, num_embeddings: int, dim: int, layer_id: int):
@@ -809,10 +823,14 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        rows = slice(self.row_start, self.row_start + self.rows)
         if self._shared:
+            # Each node needs a complete table for communication-free lookups.
+            n = param.shape[0]
+            rank, size = self.host_table.local_rank, self.host_table.local_size
+            rows = slice(n * rank // size, n * (rank + 1) // size)
             param.data[rows].copy_(loaded_weight[rows])
         else:
+            rows = slice(self.row_start, self.row_start + self.rows)
             param.data.copy_(loaded_weight[rows])
         if self.host_table is not None:
             self.host_table.dirty = True
