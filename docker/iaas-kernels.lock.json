@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/bytedance-iaas/iaas-kernels.git",
-  "revision": "7aa679809325e8af28366271fa6dff7316a42a3c",
+  "revision": "778e15245c6690b5967846cc70e049ff7bac6676",
   "version": "0.1.0.dev0",
   "platform": "linux/amd64",
   "python": "3.12",
