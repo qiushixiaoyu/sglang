@@ -3,8 +3,8 @@ import os
 
 # Both roles must select the same snapshot schema and transfer window.
 KEEP = int(os.environ.get("SGLANG_YOCO_PREFILL_KEEP", "0"))
-if KEEP not in (0, 132, 133, 134):
-    raise ValueError("Expected a disabled window or 128 SWA tokens plus B3/B4/B5 and one boundary token")
+if KEEP not in (0, 132, 133, 134, 135):
+    raise ValueError("Expected a disabled window or 128 SWA tokens plus B3/B4/B5/B6 and one boundary token")
 
 
 BORROW = os.environ.get("SGLANG_DECODE_BORROW_DIR") is not None

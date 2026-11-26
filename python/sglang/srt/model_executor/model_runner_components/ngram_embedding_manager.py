@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.speculative.ngram_embedding import update_token_table
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ForwardMode
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import get_schedule
@@ -171,6 +172,9 @@ class NgramEmbeddingManager:
 
     def _prepare_engram_history(self, batch: ScheduleBatch) -> None:
         """Refresh extend predecessors after prefix hits, retraction, or slot reuse."""
+        if batch.forward_mode.is_prebuilt() and envs.SGLANG_DSPARK_HISTORY_PROPOSALS.get():
+            from sglang.srt.speculative.dspark_components.request_history import seed_prebuilt
+            seed_prebuilt(self.engram_hasher, batch)
         n1 = self.engram_hasher.max_ngram_size - 1
         if batch.forward_mode.is_prebuilt():
             # PD decode runs no EXTEND for this request, so the row its first

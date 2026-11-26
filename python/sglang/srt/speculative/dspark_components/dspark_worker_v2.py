@@ -1242,6 +1242,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
+        history = None
+        suffix_fold_ok = True
+        if envs.SGLANG_DSPARK_HISTORY_PROPOSALS.get() and draft_tokens.shape[1] == 6:
+            hasher = self.model_runner.ngram_embedding_manager.engram_hasher
+            candidate = getattr(hasher, "_dspark_request_history", None)
+            if candidate is not None and candidate.owns(batch):
+                history = candidate
+                if (self._simulate_acc_len <= 0 and not batch.has_grammar and not batch.return_logprob
+                        and (sampling_info is None or sampling_info.is_all_greedy)
+                        and verify_logits_adjustments_are_noop(sampling_info)):
+                    # The folded verifier reads the draft sampler's persistent buffer.
+                    # Keep its address stable and fall back to eager acceptance on mismatch.
+                    draft_tokens.copy_(history.choose(batch.req_pool_indices, prefix_lens,
+                                                      draft_block_ids[:, 0], draft_tokens))
+                    if proposal.folded and self._verify_epilogue is not None:
+                        suffix_fold_ok = (draft_tokens.is_contiguous() and draft_tokens.data_ptr() ==
+                                          self._verify_epilogue.draft_tokens_buf.data_ptr())
         verify_ids_2d = torch.cat(
             [draft_block_ids[:, :1], draft_tokens], dim=1
         ).contiguous()
@@ -1256,6 +1273,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and proposal.folded
+            and suffix_fold_ok
             # The epilogue's in-graph accept is greedy (accept_greedy_triton);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
@@ -1326,6 +1344,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
+        if history is not None:
+            history.commit(batch.req_pool_indices, prefix_lens, verify_ids_2d, accept.commit_lens)
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
